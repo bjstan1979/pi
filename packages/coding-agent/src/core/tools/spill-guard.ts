@@ -18,6 +18,7 @@ export interface SpillSummaryOptions {
 	totalLines: number;
 	startLine: number;
 	visibleContent: string;
+	firstVisibleLinePartial?: boolean;
 }
 
 const MAX_STORED_CANDIDATES = 100;
@@ -60,7 +61,8 @@ const HIGH_SIGNAL_PATTERNS: Array<{ re: RegExp; weight: number }> = [
 		weight: 2,
 	},
 	{
-		re: /\b(?:error|errors)\b/i,
+		// Explicit diagnostics, rather than prose such as "error handling".
+		re: /(?:^|\s|:)error(?:\[[^\]]+\])?\s*:|\b[1-9]\d*\s+errors?\b/i,
 		weight: 2,
 	},
 	{
@@ -157,6 +159,14 @@ export class SpillGuard {
 		}
 
 		const normalized = normalizeEvidence(lineText);
+		const sameLine = this.candidates.findIndex((candidate) => candidate.line === lineNumber);
+		if (sameLine !== -1) {
+			// A very long physical line can arrive in many bounded chunks. Keep one
+			// observation for that line, preferring the stronger signal.
+			if (this.candidates[sameLine]!.weight >= weight) return;
+			this.seenSignatures.delete(this.candidates[sameLine]!.normalized);
+			this.candidates.splice(sameLine, 1);
+		}
 		// If we've already stored this exact failure signature, keep the earliest line
 		if (this.seenSignatures.has(normalized)) {
 			return;
@@ -191,14 +201,16 @@ export class SpillGuard {
 	 * already visible in visibleContent.
 	 */
 	getSummary(options: SpillSummaryOptions): string | undefined {
-		const { startLine, visibleContent } = options;
+		const { startLine, visibleContent, firstVisibleLinePartial = false } = options;
 		// If not truncated, there is no omitted region
-		if (startLine <= 1) {
+		if (startLine <= 1 && !firstVisibleLinePartial) {
 			return undefined;
 		}
 
 		// Filter candidates to those strictly in the omitted region
-		const omittedCandidates = this.candidates.filter((c) => c.line < startLine);
+		const omittedCandidates = this.candidates.filter(
+			(c) => c.line < startLine || (firstVisibleLinePartial && c.line === startLine),
+		);
 		if (omittedCandidates.length === 0) {
 			return undefined;
 		}

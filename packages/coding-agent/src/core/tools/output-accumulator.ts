@@ -125,6 +125,7 @@ export class OutputAccumulator {
 					totalLines: this.totalLines,
 					startLine,
 					visibleContent: truncation.content,
+					firstVisibleLinePartial: truncation.lastLinePartial,
 				})
 			: undefined;
 
