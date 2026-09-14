@@ -71,6 +71,7 @@ export interface BashToolDetails {
 	fullOutputPath?: string;
 	/** Why the full output could not be saved to a temp file, when it could not. */
 	fullOutputError?: string;
+	spillSummary?: string;
 }
 
 /**
@@ -329,6 +330,7 @@ export function createShellToolDefinition(
 					details: {
 						truncation: snapshot.truncation.truncated ? snapshot.truncation : undefined,
 						...outputFileDetails(snapshot),
+						spillSummary: snapshot.spillSummary,
 					},
 				});
 			};
@@ -380,7 +382,7 @@ export function createShellToolDefinition(
 				let text = snapshot.content || emptyText;
 				let details: BashToolDetails | undefined;
 				if (truncation.truncated) {
-					details = { truncation, ...outputFileDetails(snapshot) };
+					details = { truncation, ...outputFileDetails(snapshot), spillSummary: snapshot.spillSummary };
 					const file = snapshot.fullOutputFile;
 					const fullOutput =
 						file?.kind === "failed"
@@ -388,6 +390,9 @@ export function createShellToolDefinition(
 							: `Full output: ${file?.path}`;
 					const startLine = truncation.totalLines - truncation.outputLines + 1;
 					const endLine = truncation.totalLines;
+					if (snapshot.spillSummary) {
+						text += `\n\n${snapshot.spillSummary}`;
+					}
 					if (truncation.lastLinePartial) {
 						const lastLineSize = formatSize(output.getLastLineBytes());
 						text += `\n\n[Showing last ${formatSize(truncation.outputBytes)} of line ${startLine} (line is ${lastLineSize}). ${fullOutput}]`;
