@@ -1143,8 +1143,10 @@ export abstract class TuiBase extends Container implements TUI {
 		this.contentChanged = true;
 		this.renderRequested = false;
 		this.cancelRenderTimer();
-		this.lastRenderAt = performance.now();
 		this.doRender();
+		// Start the cooldown after synchronous layout so expensive renders cannot
+		// consume the entire interval and immediately schedule another frame.
+		this.lastRenderAt = performance.now();
 	}
 
 	requestRender(force = false): void {
@@ -1177,8 +1179,8 @@ export abstract class TuiBase extends Container implements TUI {
 			// callback runs. User input must preempt that throttled frame.
 			this.cancelRenderTimer();
 			this.renderRequested = false;
-			this.lastRenderAt = performance.now();
 			this.doRender();
+			this.lastRenderAt = performance.now();
 		});
 	}
 
@@ -1200,8 +1202,8 @@ export abstract class TuiBase extends Container implements TUI {
 				return;
 			}
 			this.renderRequested = false;
-			this.lastRenderAt = performance.now();
 			this.doRender();
+			this.lastRenderAt = performance.now();
 			if (this.renderRequested) {
 				this.scheduleRender();
 			}
