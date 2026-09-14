@@ -50,6 +50,8 @@ describe("SpillGuard Unit Tests", () => {
 
 		expect(isBenignLine("Completed without errors")).toBe(true);
 		expect(matchFailureEvidence("Completed without errors")).toBe(0);
+		expect(matchFailureEvidence("tests for error handling and failure recovery")).toBeGreaterThan(0);
+		expect(matchFailureEvidence("tests for error handling and recovery")).toBe(0);
 
 		expect(isBenignLine("PASS tests/auth.spec.ts (5 passed, 0 failed)")).toBe(true);
 		expect(matchFailureEvidence("PASS tests/auth.spec.ts (5 passed, 0 failed)")).toBe(0);
@@ -155,6 +157,27 @@ describe("SpillGuard Unit Tests", () => {
 		expect(summary).toBeDefined();
 		const lines = summary!.split("\n");
 		expect(lines.length).toBeLessThan(10);
+	});
+
+	it("surfaces evidence hidden in the omitted prefix of one oversized line", () => {
+		const guard = new SpillGuard();
+		guard.processLine(1, `FATAL: root cause${"x".repeat(10_000)}`);
+		const summary = guard.getSummary({
+			totalLines: 1,
+			startLine: 1,
+			visibleContent: "x".repeat(100),
+			firstVisibleLinePartial: true,
+		});
+		expect(summary).toContain("FATAL: root cause");
+	});
+
+	it("keeps at most one observation for one physical line", () => {
+		const guard = new SpillGuard();
+		guard.processLine(1, "ERROR: first bounded chunk");
+		guard.processLine(1, "ERROR: later bounded chunk");
+		const summary = guard.getSummary({ totalLines: 2, startLine: 2, visibleContent: "tail" });
+		expect(summary?.match(/Line 1:/g)).toHaveLength(1);
+		expect(summary).toContain("first bounded chunk");
 	});
 });
 
