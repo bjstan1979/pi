@@ -1,6 +1,9 @@
 import type { WriteStream } from "node:fs";
 import { open } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createOutputFileStream } from "../../utils/output-files.ts";
+import { SpillGuard } from "./spill-guard.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, type TruncationResult, truncateTail } from "./truncate.ts";
 
 export interface OutputAccumulatorOptions {
@@ -13,6 +16,7 @@ export interface OutputSnapshot {
 	content: string;
 	truncation: TruncationResult;
 	fullOutputPath?: string;
+	spillSummary?: string;
 }
 
 export interface FullOutput {
@@ -38,6 +42,9 @@ export class OutputAccumulator {
 	private readonly maxRollingBytes: number;
 	private readonly tempFilePrefix: string;
 	private readonly decoder = new TextDecoder();
+	private readonly spillGuard = new SpillGuard();
+	private pendingLine = "";
+	private currentLineNumber = 0;
 
 	private rawChunks: Buffer[] = [];
 	private tailText = "";
@@ -83,6 +90,11 @@ export class OutputAccumulator {
 		}
 		this.finished = true;
 		this.appendDecodedText(this.decoder.decode());
+		if (this.pendingLine.length > 0) {
+			this.currentLineNumber++;
+			this.spillGuard.processLine(this.currentLineNumber, this.pendingLine);
+			this.pendingLine = "";
+		}
 		if (this.shouldUseTempFile()) {
 			this.ensureTempFile();
 		}
@@ -111,10 +123,20 @@ export class OutputAccumulator {
 			this.ensureTempFile();
 		}
 
+		const startLine = truncation.lastLinePartial ? this.totalLines : this.totalLines - truncation.outputLines + 1;
+		const spillSummary = truncation.truncated
+			? this.spillGuard.getSummary({
+					totalLines: this.totalLines,
+					startLine,
+					visibleContent: truncation.content,
+				})
+			: undefined;
+
 		return {
 			content: truncation.content,
 			truncation,
 			fullOutputPath: this.tempFilePath,
+			spillSummary,
 		};
 	}
 
@@ -183,6 +205,21 @@ export class OutputAccumulator {
 		if (text.length === 0) {
 			return;
 		}
+
+		let pending = this.pendingLine + text;
+		let newlineIdx = pending.indexOf("\n");
+		while (newlineIdx !== -1) {
+			const line = pending.slice(0, newlineIdx);
+			this.currentLineNumber++;
+			this.spillGuard.processLine(this.currentLineNumber, line);
+			pending = pending.slice(newlineIdx + 1);
+			newlineIdx = pending.indexOf("\n");
+		}
+		if (pending.length > 4096) {
+			this.spillGuard.processLine(this.currentLineNumber + 1, pending.slice(0, 4096));
+			pending = pending.slice(pending.length - 2048);
+		}
+		this.pendingLine = pending;
 
 		const bytes = byteLength(text);
 		this.totalDecodedBytes += bytes;
