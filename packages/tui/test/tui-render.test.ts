@@ -140,6 +140,25 @@ describe("TUI render scheduling", () => {
 		assert.deepStrictEqual(component.lines, ["typed"]);
 		tui.stop();
 	});
+
+	it("preserves terminal scrollback during a full redraw", async () => {
+		const terminal = new LoggingVirtualTerminal(40, 10);
+		const tui: TUI = new TuiMainScreen(terminal);
+		const component = new TestComponent();
+		component.lines = ["first frame"];
+		tui.addChild(component);
+
+		tui.start();
+		await terminal.waitForRender();
+		terminal.clearWrites();
+		tui.requestRender(true);
+		await terminal.waitForRender();
+
+		const writes = terminal.getWrites();
+		assert.ok(writes.includes("\x1b[2J"), "full redraw should clear the viewport");
+		assert.ok(!writes.includes("\x1b[3J"), "full redraw must preserve terminal scrollback");
+		tui.stop();
+	});
 });
 
 describe("TUI debug logging", () => {
