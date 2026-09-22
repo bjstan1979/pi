@@ -381,6 +381,33 @@ describe("AgentSession prompt characterization", () => {
 		expect(getMessageText(harness.session.messages[1]!)).toBe("from extension");
 	});
 
+	it("omits terminal-error tool calls from future model context while retaining raw diagnostics", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("ghost", {}), {
+				stopReason: "error",
+				errorMessage: "invalid_api_key",
+			}),
+		]);
+
+		await harness.session.prompt("trigger terminal provider failure");
+
+		const assistantEntry = harness.sessionManager
+			.getEntries()
+			.find((entry) => entry.type === "message" && entry.message.role === "assistant");
+		expect(assistantEntry?.type).toBe("message");
+		if (!assistantEntry || assistantEntry.type !== "message") throw new Error("missing raw terminal failure");
+		expect(assistantEntry.message.content).toContainEqual(expect.objectContaining({ type: "toolCall", name: "ghost" }));
+		expect(
+			harness.sessionManager
+				.getEntries()
+				.filter((entry) => entry.type === "context_edit")
+				.some((entry) => entry.targetId === assistantEntry.id && entry.replacement === null),
+		).toBe(true);
+		expect(harness.sessionManager.buildSessionContext().messages).not.toContainEqual(assistantEntry.message);
+	});
+
 	it("does not report streamingBehavior to input handlers while idle", async () => {
 		const inputEvents: InputEvent[] = [];
 		const harness = await createHarness({
