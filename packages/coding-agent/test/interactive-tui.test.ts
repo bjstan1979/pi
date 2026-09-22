@@ -101,6 +101,7 @@ describe("createInteractiveTui", () => {
 			await terminal.waitForRender();
 			terminal.sendInput("\x1b[<64;1;1M");
 			await terminal.waitForRender();
+			expect(terminal.getViewport()[0]).toContain("line 1");
 			expect(terminal.getViewport()[3]).toContain("↓ Jump to latest message · Ctrl+J");
 		} finally {
 			ui.stop();
