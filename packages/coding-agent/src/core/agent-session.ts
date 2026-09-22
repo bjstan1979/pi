@@ -1146,6 +1146,14 @@ export class AgentSession {
 		// Handle session persistence
 		if (event.type === "message_end") {
 			let entryId: string | undefined;
+			// A provider may finish with an error or abort after streaming a tool call
+			// that will never execute. Keep the raw attempt for diagnostics, but use
+			// Pi 0.87's append-only context edit so this unusable call cannot become
+			// orphaned future model context.
+			const omitTerminalToolCallFailure =
+				event.message.role === "assistant" &&
+				(event.message.stopReason === "error" || event.message.stopReason === "aborted") &&
+				event.message.content.some((part) => part.type === "toolCall");
 			// Check if this is a custom message from extensions
 			if (event.message.role === "custom") {
 				// Persist as CustomMessageEntry
@@ -1165,6 +1173,9 @@ export class AgentSession {
 				entryId = this.sessionManager.appendMessage(event.message);
 			}
 			if (entryId) this._entryIdsByMessage.set(event.message, entryId);
+			if (omitTerminalToolCallFailure) {
+				this._omitRecoveryAttempt(event.message as AssistantMessage);
+			}
 			// Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
 
 			if (event.message.role === "assistant") {
