@@ -2441,6 +2441,11 @@ export class AgentSession {
 		content: string | (TextContent | ImageContent)[],
 		options?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean },
 	): Promise<void> {
+		// Local downstream contract (RT prompt-acceptance): extensions receive a
+		// boolean acceptance callback. Upstream 0.99.1 replaced the boolean
+		// preflight callback with a PromptDisposition string; any non-error
+		// disposition (handled/queued/started) maps to accepted=true, and a
+		// preflight failure maps to accepted=false.
 		// Normalize content to text string + optional images
 		let text: string;
 		let images: ImageContent[] | undefined;

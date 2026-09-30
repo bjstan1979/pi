@@ -314,7 +314,7 @@ export interface MiddleTruncationResult {
  */
 export function truncateMiddle(content: string, maxBytes: number): MiddleTruncationResult {
 	const buf = Buffer.from(content, "utf-8");
-	const totalLines = splitLinesForCounting(content).length;
+	const totalLines = countTruncationLines(content);
 	if (buf.length <= maxBytes) {
 		return { content, truncated: false, removedChars: 0, totalBytes: buf.length, totalLines };
 	}
