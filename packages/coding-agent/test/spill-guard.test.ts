@@ -12,6 +12,27 @@ function getTextOutput(result: { content?: Array<{ type: string; text?: string }
 	);
 }
 
+// 0.99.x delivers tool failures as structured isError results instead of
+// throwing. Extract the failure text from either delivery path so the
+// evidence assertions below stay delivery-agnostic.
+async function executeFailureText(
+	bash: ReturnType<typeof createBashTool>,
+	id: string,
+	params: { command: string },
+): Promise<string> {
+	try {
+		const result = await bash.execute(id, params);
+		if (result && typeof result === "object" && "isError" in result && result.isError === true) {
+			return ((result as { content?: Array<{ type: string; text?: string }> }).content ?? [])
+				.map((part) => (part.type === "text" ? (part.text ?? "") : ""))
+				.join("\n");
+		}
+		return "";
+	} catch (err) {
+		return err instanceof Error ? err.message : String(err);
+	}
+}
+
 describe("SpillGuard Unit Tests", () => {
 	it("detects bare token FAIL in runner outputs", () => {
 		// Bare FAIL token as produced by Jest/Vitest/Go
@@ -209,15 +230,7 @@ describe("SpillGuard Integration with Bash Tool", () => {
 
 		const bash = createBashTool(process.cwd(), { operations });
 
-		let caughtError: Error | undefined;
-		try {
-			await bash.execute("test-bare-fail", { command: "test" });
-		} catch (err) {
-			caughtError = err as Error;
-		}
-
-		expect(caughtError).toBeDefined();
-		const message = caughtError!.message;
+		const message = await executeFailureText(bash, "test-bare-fail", { command: "test" });
 		// Must include omitted output failure evidence
 		expect(message).toContain("[Omitted output contains failure evidence");
 		expect(message).toContain("Line 42: FAIL tests/auth/token.spec.ts (status: 401)");
@@ -246,16 +259,9 @@ describe("SpillGuard Integration with Bash Tool", () => {
 
 		const bash = createBashTool(process.cwd(), { operations });
 
-		let caughtError: Error | undefined;
-		try {
-			await bash.execute("test-error-pattern", { command: "test" });
-		} catch (err) {
-			caughtError = err as Error;
-		}
-
-		expect(caughtError).toBeDefined();
-		expect(caughtError!.message).toContain("ERROR: Cannot find module 'left-pad'");
-		expect(caughtError!.message).toContain("[Omitted output contains failure evidence");
+		const message = await executeFailureText(bash, "test-error-pattern", { command: "test" });
+		expect(message).toContain("ERROR: Cannot find module 'left-pad'");
+		expect(message).toContain("[Omitted output contains failure evidence");
 	});
 
 	it("produces no false note for clean output even when truncated", async () => {
@@ -306,15 +312,7 @@ describe("SpillGuard Integration with Bash Tool", () => {
 
 		const bash = createBashTool(process.cwd(), { operations });
 
-		let caughtError: Error | undefined;
-		try {
-			await bash.execute("test-no-duplicate", { command: "test" });
-		} catch (err) {
-			caughtError = err as Error;
-		}
-
-		expect(caughtError).toBeDefined();
-		const text = caughtError!.message;
+		const text = await executeFailureText(bash, "test-no-duplicate", { command: "test" });
 		// The error is visible in the tail
 		expect(text).toContain("FAIL tests/login.spec.ts: invalid credentials");
 		// Since it's already visible in the tail, it should NOT be duplicated in an omitted notice
@@ -341,15 +339,7 @@ describe("SpillGuard Integration with Bash Tool", () => {
 
 		const bash = createBashTool(process.cwd(), { operations });
 
-		let caughtError: Error | undefined;
-		try {
-			await bash.execute("test-bounded-output", { command: "test" });
-		} catch (err) {
-			caughtError = err as Error;
-		}
-
-		expect(caughtError).toBeDefined();
-		const text = caughtError!.message;
+		const text = await executeFailureText(bash, "test-bounded-output", { command: "test" });
 		expect(text).toContain("[Omitted output contains failure evidence");
 		// Count lines starting with "  Line "
 		const summaryLines = text.split("\n").filter((l) => l.startsWith("  Line "));
@@ -399,17 +389,9 @@ describe("SpillGuard Real Process End-to-End Tests", () => {
 			}
 			process.exitCode = 1;
 		`;
-		let caughtError: Error | undefined;
-		try {
-			await bash.execute("real-bare-fail", {
-				command: `node -e '${script.replace(/\n/g, " ")}'`,
-			});
-		} catch (err) {
-			caughtError = err as Error;
-		}
-
-		expect(caughtError).toBeDefined();
-		const message = caughtError!.message;
+		const message = await executeFailureText(bash, "real-bare-fail", {
+			command: `node -e '${script.replace(/\n/g, " ")}'`,
+		});
 		expect(message).toContain("[Omitted output contains failure evidence");
 		expect(message).toContain("Line 42: FAIL tests/core/token.spec.ts (expected 200, got 401)");
 		expect(message).toMatch(/\[Showing lines \d+-2500 of 2500.*\. Full output: /);
@@ -431,17 +413,9 @@ describe("SpillGuard Real Process End-to-End Tests", () => {
 			}
 			process.exitCode = 1;
 		`;
-		let caughtError: Error | undefined;
-		try {
-			await bash.execute("real-adversarial-flood", {
-				command: `node -e '${script.replace(/\n/g, " ")}'`,
-			});
-		} catch (err) {
-			caughtError = err as Error;
-		}
-
-		expect(caughtError).toBeDefined();
-		const message = caughtError!.message;
+		const message = await executeFailureText(bash, "real-adversarial-flood", {
+			command: `node -e '${script.replace(/\n/g, " ")}'`,
+		});
 		// The omitted root cause MUST be surfaced
 		expect(message).toContain('ERROR: Cannot find module "left-pad"');
 		// Normal truncation notice must be preserved
@@ -471,17 +445,9 @@ describe("SpillGuard Real Process End-to-End Tests", () => {
 			}
 			process.exitCode = 1;
 		`;
-		let caughtError: Error | undefined;
-		try {
-			await bash.execute("real-duplicate-check", {
-				command: `node -e '${script.replace(/\n/g, " ")}'`,
-			});
-		} catch (err) {
-			caughtError = err as Error;
-		}
-
-		expect(caughtError).toBeDefined();
-		const message = caughtError!.message;
+		const message = await executeFailureText(bash, "real-duplicate-check", {
+			command: `node -e '${script.replace(/\n/g, " ")}'`,
+		});
 		// The error is in the visible tail
 		expect(message).toContain("FAIL tests/auth.spec.ts (invalid token)");
 		// No omitted output failure notice since it's already in the tail
