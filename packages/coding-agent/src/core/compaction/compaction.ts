@@ -52,6 +52,8 @@ import {
 export interface CompactionDetails {
 	readFiles: string[];
 	modifiedFiles: string[];
+	/** Structured extension compactions may opt into Pi's file-operation carryover. */
+	fileOpsVersion?: 1;
 }
 
 /**
@@ -67,14 +69,16 @@ function extractFileOperations(
 	// Collect from previous compaction's details (if pi-generated)
 	if (prevCompactionIndex >= 0) {
 		const prevCompaction = entries[prevCompactionIndex] as CompactionEntry;
-		if (!prevCompaction.fromHook && prevCompaction.details) {
+		if (prevCompaction.details) {
 			// fromHook field kept for session file compatibility
 			const details = prevCompaction.details as CompactionDetails;
-			if (Array.isArray(details.readFiles)) {
-				for (const f of details.readFiles) fileOps.read.add(f);
-			}
-			if (Array.isArray(details.modifiedFiles)) {
-				for (const f of details.modifiedFiles) fileOps.edited.add(f);
+			if (!prevCompaction.fromHook || details.fileOpsVersion === 1) {
+				if (Array.isArray(details.readFiles)) {
+					for (const f of details.readFiles) fileOps.read.add(f);
+				}
+				if (Array.isArray(details.modifiedFiles)) {
+					for (const f of details.modifiedFiles) fileOps.edited.add(f);
+				}
 			}
 		}
 	}
