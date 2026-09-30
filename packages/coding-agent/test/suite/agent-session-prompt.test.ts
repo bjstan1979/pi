@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import {
+	type AssistantMessage,
 	fauxAssistantMessage,
 	fauxToolCall,
 	getCurrentSystemPrompt,
@@ -398,7 +399,8 @@ describe("AgentSession prompt characterization", () => {
 			.find((entry) => entry.type === "message" && entry.message.role === "assistant");
 		expect(assistantEntry?.type).toBe("message");
 		if (!assistantEntry || assistantEntry.type !== "message") throw new Error("missing raw terminal failure");
-		expect(assistantEntry.message.content).toContainEqual(expect.objectContaining({ type: "toolCall", name: "ghost" }));
+		const assistantMessage = assistantEntry.message as AssistantMessage;
+		expect(assistantMessage.content).toContainEqual(expect.objectContaining({ type: "toolCall", name: "ghost" }));
 		expect(
 			harness.sessionManager
 				.getEntries()
