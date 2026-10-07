@@ -1,7 +1,5 @@
 import type { WriteStream } from "node:fs";
 import { open } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { createOutputFileStream } from "../../utils/output-files.ts";
 import { SpillGuard } from "./spill-guard.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, type TruncationResult, truncateTail } from "./truncate.ts";
