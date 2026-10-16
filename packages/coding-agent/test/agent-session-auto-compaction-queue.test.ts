@@ -132,6 +132,59 @@ describe("AgentSession auto-compaction queue resume", () => {
 		expect(continueSpy).not.toHaveBeenCalled();
 	});
 
+	it("restores omitted response when overflow compaction fails", async () => {
+		const model = session.model!;
+		const userMessage = {
+			role: "user" as const,
+			content: [{ type: "text" as const, text: "request" }],
+			timestamp: Date.now() - 1,
+		};
+		const overflowMessage: AssistantMessage = {
+			role: "assistant",
+			content: [],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 0,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 1,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "length",
+			timestamp: Date.now(),
+		};
+		sessionManager.appendMessage(userMessage);
+		const assistantEntryId = sessionManager.appendMessage(overflowMessage);
+		session.agent.state.messages = [userMessage, overflowMessage];
+
+		const runAutoCompactionSpy = vi
+			.spyOn(
+				session as unknown as {
+					_runAutoCompaction: (reason: "overflow" | "threshold", willRetry: boolean) => Promise<boolean>;
+				},
+				"_runAutoCompaction",
+			)
+			.mockResolvedValue(false);
+		const checkCompaction = (
+			session as unknown as {
+				_checkCompaction: (assistantMessage: AssistantMessage, skipAbortedCheck?: boolean) => Promise<boolean>;
+			}
+		)._checkCompaction.bind(session);
+
+		await expect(checkCompaction(overflowMessage)).resolves.toBe(false);
+		const edits = sessionManager.getEntries().filter((entry) => entry.type === "context_edit");
+		expect(edits.at(-1)).toMatchObject({ targetId: assistantEntryId, replacement: { content: [] } });
+		expect(sessionManager.buildSessionProjection().messages).toEqual(
+			expect.arrayContaining([expect.objectContaining({ role: "assistant", stopReason: "length", content: [] })]),
+		);
+
+		await checkCompaction(overflowMessage);
+		expect(runAutoCompactionSpy).toHaveBeenCalledTimes(2);
+	});
+
 	it("should not compact repeatedly after overflow recovery already attempted", async () => {
 		const model = session.model!;
 		const overflowMessage: AssistantMessage = {
@@ -156,11 +209,11 @@ describe("AgentSession auto-compaction queue resume", () => {
 		const runAutoCompactionSpy = vi
 			.spyOn(
 				session as unknown as {
-					_runAutoCompaction: (reason: "overflow" | "threshold", willRetry: boolean) => Promise<void>;
+					_runAutoCompaction: (reason: "overflow" | "threshold", willRetry: boolean) => Promise<boolean>;
 				},
 				"_runAutoCompaction",
 			)
-			.mockResolvedValue();
+			.mockResolvedValue(true);
 
 		const events: Array<{ type: string; reason: string; errorMessage?: string }> = [];
 		session.subscribe((event) => {

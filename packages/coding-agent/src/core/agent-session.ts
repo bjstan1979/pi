@@ -405,6 +405,13 @@ export class AgentSession {
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _overflowRecoveryAttempted = false;
 
+	// Targets omitted for the current overflow compaction attempt. If compaction
+	// cannot complete, append-only replacement edits restore their model context.
+	private _pendingRecoveryOmissions: Array<{
+		targetId: string;
+		replacement: NonNullable<ContextEditEntry["replacement"]>;
+	}> = [];
+
 	// Branch summarization state
 	private _branchSummaryAbortController: AbortController | undefined = undefined;
 
@@ -1252,7 +1259,9 @@ export class AgentSession {
 	 * found in the projected context, so the pair stays together whether the attempt comes from
 	 * the current run or a resumed session. An unpaired result fails the next request (#11227).
 	 */
-	private _omitRecoveryAttempt(message: AssistantMessage): void {
+	private _omitRecoveryAttempt(
+		message: AssistantMessage,
+	): Array<{ targetId: string; replacement: NonNullable<ContextEditEntry["replacement"]> }> {
 		const toolCallIds = new Set(message.content.flatMap((block) => (block.type === "toolCall" ? [block.id] : [])));
 		// A context edit replaces the projected copy, so match it by source entry as well.
 		const entryId = this._findPersistedMessageEntryId(message);
@@ -1267,18 +1276,41 @@ export class AgentSession {
 		}
 		const targets = [message, ...toolResults];
 		const targetIds = targets.map((target) => this._findPersistedMessageEntryId(target));
+		const omissions: Array<{ targetId: string; replacement: NonNullable<ContextEditEntry["replacement"]> }> = [];
 		const unresolvedProjectedTarget = targets.some(
 			(target, index) => targetIds[index] === undefined && this.agent.state.messages.includes(target),
 		);
 		if (unresolvedProjectedTarget) {
 			throw new Error("Cannot persist recovery omission because a projected message has no source entry");
 		}
-		for (const targetId of targetIds) {
+		for (const [index, targetId] of targetIds.entries()) {
 			if (!targetId) continue;
+			const target = targets[index];
+			if (
+				target.role !== "user" &&
+				target.role !== "assistant" &&
+				target.role !== "toolResult" &&
+				target.role !== "custom"
+			) {
+				continue;
+			}
+			const replacement = { content: target.content };
+			omissions.push({ targetId, replacement });
 			const editId = this.sessionManager.appendContextEdit(targetId, null);
 			const entry = this.sessionManager.getEntry(editId);
 			if (entry) this._emit({ type: "entry_appended", entry });
 		}
+		this._refreshFinalizedContext();
+		return omissions;
+	}
+
+	private _restoreRecoveryAttempt(): void {
+		for (const omission of this._pendingRecoveryOmissions) {
+			const editId = this.sessionManager.appendContextEdit(omission.targetId, omission.replacement);
+			const entry = this.sessionManager.getEntry(editId);
+			if (entry) this._emit({ type: "entry_appended", entry });
+		}
+		this._pendingRecoveryOmissions = [];
 		this._refreshFinalizedContext();
 	}
 
@@ -3114,11 +3146,19 @@ export class AgentSession {
 				return false;
 			}
 
-			// Persistently omit the selected final attempt before post-run recovery compaction.
+			// Omit the selected final attempt while preparing recovery compaction. The
+			// omission is restored if compaction cannot complete, because an append-only
+			// context edit must not strand a session after a failed recovery operation.
 			this._overflowRecoveryAttempted = true;
-			this._omitRecoveryAttempt(assistantMessage);
+			this._pendingRecoveryOmissions = this._omitRecoveryAttempt(assistantMessage);
 			const retry = await this._runAutoCompaction("overflow", willRetry);
-			if (retry) this._failedResponse = assistantMessage;
+			if (retry) {
+				this._pendingRecoveryOmissions = [];
+				this._failedResponse = assistantMessage;
+			} else {
+				this._restoreRecoveryAttempt();
+				this._overflowRecoveryAttempted = false;
+			}
 			return retry;
 		}
 
