@@ -41,6 +41,7 @@ import type {
 	SystemMessage,
 	TextContent,
 	ToolResultMessage,
+	UserMessage,
 	Usage,
 } from "@earendil-works/pi-ai/compat";
 import {
@@ -1299,7 +1300,14 @@ export class AgentSession {
 			const projectedTarget = projectedEntry?.messages.find(
 				(message) => message.role === target.role && message.timestamp === target.timestamp,
 			);
-			const replacement = { content: projectedTarget?.content ?? target.content };
+			const contentTarget = target as UserMessage | AssistantMessage | ToolResultMessage | CustomMessage;
+			const contentProjectedTarget = projectedTarget as
+				| UserMessage
+				| AssistantMessage
+				| ToolResultMessage
+				| CustomMessage
+				| undefined;
+			const replacement = { content: contentProjectedTarget?.content ?? contentTarget.content };
 			omissions.push({ targetId, replacement });
 			const editId = this.sessionManager.appendContextEdit(targetId, null);
 			const entry = this.sessionManager.getEntry(editId);
