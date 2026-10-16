@@ -918,12 +918,14 @@ describe("durable length recovery", () => {
 		await harness.session.prompt("next prompt");
 
 		const edits = harness.sessionManager.getEntries().filter((entry) => entry.type === "context_edit");
-		expect(edits.filter((entry) => entry.targetId === partialId).at(-1)?.replacement).toBeNull();
+		expect(edits.filter((entry) => entry.targetId === partialId).at(-1)?.replacement).toEqual({
+			content: [{ type: "text", text: "edited partial" }],
+		});
 		expect(
 			harness.sessionManager
 				.buildSessionProjection()
 				.messages.some((message) => getMessageText(message) === "edited partial"),
-		).toBe(false);
+		).toBe(true);
 	});
 
 	it("recovers an explicit overflow error after a retained boundary replacement", async () => {
@@ -1057,7 +1059,7 @@ describe("durable length recovery", () => {
 			harness.sessionManager
 				.buildSessionProjection()
 				.messages.some((message) => getMessageText(message) === "partial response"),
-		).toBe(false);
+		).toBe(true);
 		expect(harness.faux.state.callCount).toBe(2);
 	});
 });

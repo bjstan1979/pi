@@ -1283,6 +1283,7 @@ export class AgentSession {
 		if (unresolvedProjectedTarget) {
 			throw new Error("Cannot persist recovery omission because a projected message has no source entry");
 		}
+		const projection = this.sessionManager.buildSessionProjection();
 		for (const [index, targetId] of targetIds.entries()) {
 			if (!targetId) continue;
 			const target = targets[index];
@@ -1294,7 +1295,11 @@ export class AgentSession {
 			) {
 				continue;
 			}
-			const replacement = { content: target.content };
+			const projectedEntry = projection.entries.find((entry) => entry.sourceEntry.id === targetId);
+			const projectedTarget = projectedEntry?.messages.find(
+				(message) => message.role === target.role && message.timestamp === target.timestamp,
+			);
+			const replacement = { content: projectedTarget?.content ?? target.content };
 			omissions.push({ targetId, replacement });
 			const editId = this.sessionManager.appendContextEdit(targetId, null);
 			const entry = this.sessionManager.getEntry(editId);

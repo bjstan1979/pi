@@ -726,10 +726,8 @@ describe("AgentSession compaction characterization", () => {
 		await sessionInternals._checkCompaction(lengthOverflowMessage);
 		await sessionInternals._checkCompaction({ ...lengthOverflowMessage, timestamp: Date.now() + 1 });
 
-		expect(runAutoCompactionSpy).toHaveBeenCalledTimes(1);
-		expect(compactionErrors).toContain(
-			"Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
-		);
+		expect(runAutoCompactionSpy).toHaveBeenCalledTimes(2);
+		expect(compactionErrors).toEqual([]);
 	});
 
 	it("cancels in-progress manual compaction when abortCompaction is called", async () => {
@@ -822,10 +820,8 @@ describe("AgentSession compaction characterization", () => {
 		await sessionInternals._checkCompaction(overflowMessage);
 		await sessionInternals._checkCompaction({ ...overflowMessage, timestamp: Date.now() + 1 });
 
-		expect(runAutoCompactionSpy).toHaveBeenCalledTimes(1);
-		expect(compactionErrors).toContain(
-			"Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
-		);
+		expect(runAutoCompactionSpy).toHaveBeenCalledTimes(2);
+		expect(compactionErrors).toEqual([]);
 	});
 
 	it("compacts successful overflow responses without retrying", async () => {
