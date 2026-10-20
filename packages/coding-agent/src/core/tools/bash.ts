@@ -20,6 +20,8 @@ import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult } from "./truncate.ts";
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
+/** Highest exit code a caller may declare as expected: 126/127 are shell-level failures and 128-255 is the 128 + signal convention. */
+const MAX_DECLARABLE_EXIT_CODE = 125;
 /** Output limit of `structuredContent.output`, which programmatic callers such as codemode scripts receive. */
 const STRUCTURED_OUTPUT_MAX_BYTES = 1024 * 1024;
 const MAX_TIMEOUT_SECONDS = MAX_TIMEOUT_MS / 1000;
@@ -40,11 +42,23 @@ function resolveTimeoutMs(timeout: number | undefined): number | undefined {
 const bashSchema = Type.Object({
 	command: Type.String({ description: "Shell command to execute" }),
 	timeout: Type.Optional(Type.Number({ description: "Timeout in seconds (optional, no default timeout)" })),
+	expected_exit_codes: Type.Optional(
+		Type.Array(Type.Integer({ minimum: 0, maximum: MAX_DECLARABLE_EXIT_CODE }), {
+			minItems: 1,
+			maxItems: 16,
+			uniqueItems: true,
+			description:
+				"Exit codes that mean the command answered as intended, for commands whose non-zero exit is a result rather than a failure (for example 1 from grep means no match). Exit 0 is always success and can be omitted. Codes above 125 cannot be declared: 126 is not executable, 127 is not found, and 128-255 reports a signal termination. Signals and timeouts are never expected.",
+		}),
+	),
 });
 
 export const bashToolSystemPromptContribution = {
 	snippet: "Execute bash commands (ls, grep, find, etc.)",
-	guidelines: ["You can inspect PI_* environment variables for current model and session details."],
+	guidelines: [
+		"You can inspect PI_* environment variables for current model and session details.",
+		'A non-zero exit code is not automatically a failure: 1 from grep, rg, diff, cmp, pgrep or lsof means "no match" or "different". List those codes in expected_exit_codes instead of appending `|| true`, which also hides commands that never ran.',
+	],
 } as const;
 
 export type BashToolInput = Static<typeof bashSchema>;
@@ -79,7 +93,9 @@ export interface BashOperations {
 	 * @param cwd Working directory
 	 * @param options Execution options
 	 * @returns Promise resolving to the exit code. Report signal terminations as 128 + signal number;
-	 * a null exit code is treated as a failed command.
+	 * a null exit code is treated as a failed command. Also return `exitSignal` with the terminating
+	 * signal name when it is known: a signal termination is never treated as an expected exit code.
+	 * Implementations that delegate to a remote host may omit it.
 	 */
 	exec: (
 		command: string,
@@ -90,7 +106,7 @@ export interface BashOperations {
 			timeout?: number;
 			env?: NodeJS.ProcessEnv;
 		},
-	) => Promise<{ exitCode: number | null }>;
+	) => Promise<{ exitCode: number | null; exitSignal?: string | null }>;
 }
 
 /** Shared process execution used by the built-in shell tools. */
@@ -155,7 +171,10 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 				// A signal-killed shell has no exit code. Use the standard shell convention so
 				// callers do not mistake the termination for a successful command.
 				const signalCode = child.signalCode;
-				return { exitCode: exitCode ?? (signalCode ? 128 + (osConstants.signals[signalCode] ?? 0) : 1) };
+				return {
+					exitCode: exitCode ?? (signalCode ? 128 + (osConstants.signals[signalCode] ?? 0) : 1),
+					exitSignal: signalCode ?? null,
+				};
 			} finally {
 				if (child.pid) untrackDetachedChildPid(child.pid);
 				if (timeoutHandle) clearTimeout(timeoutHandle);
@@ -252,7 +271,7 @@ export function createShellToolDefinition(
 	return {
 		name: config.name,
 		label: config.label,
-		description: `Execute a ${config.shellName} command in the current working directory. Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.`,
+		description: `Execute a ${config.shellName} command in the current working directory. Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds. A non-zero exit code is an error unless it is listed in expected_exit_codes (1-125); 126-255 cannot be declared.`,
 		promptSnippet: config.promptSnippet,
 		promptGuidelines: exposeSessionEnvironment && config.promptGuidelines ? [...config.promptGuidelines] : undefined,
 		parameters: bashSchema,
@@ -260,7 +279,11 @@ export function createShellToolDefinition(
 		constrainedSampling: { type: "json_schema", strict: "prefer" },
 		async execute(
 			_toolCallId,
-			{ command, timeout }: { command: string; timeout?: number },
+			{
+				command,
+				timeout,
+				expected_exit_codes,
+			}: { command: string; timeout?: number; expected_exit_codes?: number[] },
 			signal?: AbortSignal,
 			onUpdate?,
 			ctx?: ExtensionContext,
@@ -360,6 +383,7 @@ export function createShellToolDefinition(
 
 			try {
 				let exitCode: number | null;
+				let exitSignal: string | null | undefined;
 				try {
 					const result = await ops.exec(spawnContext.command, spawnContext.cwd, {
 						onData: handleData,
@@ -368,6 +392,7 @@ export function createShellToolDefinition(
 						env: spawnContext.env,
 					});
 					exitCode = result.exitCode;
+					exitSignal = result.exitSignal;
 				} catch (err) {
 					const snapshot = await finishOutput();
 					const { text } = formatOutput(snapshot, "");
@@ -397,6 +422,19 @@ export function createShellToolDefinition(
 					exit_code: exitCode,
 					wall_time_seconds: wallTimeSeconds,
 				};
+				// Exit 0 is always success; expected_exit_codes is only consulted for a non-zero exit.
+				// A signal termination is never expected: 128 + signal is not declarable, and the real
+				// signal name is only known when the shell itself was killed.
+				const signalled = exitSignal !== null && exitSignal !== undefined;
+				if (exitCode !== 0 && !signalled && (expected_exit_codes ?? []).includes(exitCode)) {
+					return {
+						content: [
+							{ type: "text", text: appendStatus(outputText, `Exit code ${exitCode} (declared expected)`) },
+						],
+						details,
+						structuredContent,
+					};
+				}
 				if (exitCode !== 0) {
 					return {
 						content: [{ type: "text", text: appendStatus(outputText, `Command exited with code ${exitCode}`) }],
