@@ -3164,10 +3164,15 @@ export class AgentSession {
 			// context edit must not strand a session after a failed recovery operation.
 			this._overflowRecoveryAttempted = true;
 			this._pendingRecoveryOmissions = this._omitRecoveryAttempt(assistantMessage);
-			const retry = await this._runAutoCompaction("overflow", willRetry);
-			if (retry) {
+			let nothingToCompact = false;
+			const retry = await this._runAutoCompaction("overflow", willRetry, () => {
+				nothingToCompact = true;
+			});
+			if (retry || nothingToCompact) {
+				// Omitting the failed pair may leave only the current user turn.
+				// That is not a compaction failure: keep the unusable pair omitted.
 				this._pendingRecoveryOmissions = [];
-				this._failedResponse = assistantMessage;
+				if (retry) this._failedResponse = assistantMessage;
 			} else {
 				this._restoreRecoveryAttempt();
 				this._overflowRecoveryAttempted = false;
@@ -3221,9 +3226,14 @@ export class AgentSession {
 	 *
 	 * @param reason Automatic trigger selected by `_checkCompaction()`
 	 * @param willRetry Whether to continue the interrupted turn after overflow compaction
+	 * @param onNoPreparation Reports a no-op separately from failure; false alone only means no continuation.
 	 * @returns Whether the post-run loop should call `agent.continue()`
 	 */
-	private async _runAutoCompaction(reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
+	private async _runAutoCompaction(
+		reason: "overflow" | "threshold",
+		willRetry: boolean,
+		onNoPreparation?: () => void,
+	): Promise<boolean> {
 		const model = this.model;
 		const settings = this.settingsManager.getCompactionSettings(model);
 		let abortController: AbortController | undefined;
@@ -3239,6 +3249,7 @@ export class AgentSession {
 			const pathEntries = this.sessionManager.getBranch();
 			const preparation = prepareCompaction(pathEntries, settings);
 			if (!preparation) {
+				onNoPreparation?.();
 				return false;
 			}
 
