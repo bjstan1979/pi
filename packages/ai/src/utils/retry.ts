@@ -79,6 +79,8 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	"reset before headers",
 	"socket hang up",
 	"socket connection was closed",
+	// Downstream: a provider abort after no SSE bytes is a transient transport hang.
+	"stream stalled",
 	"timed? out",
 	"timeout",
 	"terminated",

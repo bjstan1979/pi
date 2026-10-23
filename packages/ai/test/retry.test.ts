@@ -16,6 +16,28 @@ const azurePeakLoadError =
 	"The system is currently experiencing high demand and cannot process your request. Your request exceeds the maximum usage size allowed during peak load. For improved capacity reliability, consider switching to Provisioned Throughput.";
 
 describe("provider retry classification", () => {
+	it.each([
+		["stream stalled: no data for 120000ms", true],
+		["stream stalled: no data for 240000ms", true],
+		["Stream Stalled: no data for 1ms", true],
+		["terminated -> other side closed (UND_ERR_SOCKET)", true],
+		["fetch failed -> Connect Timeout Error (attempt 1)", true],
+		["Individual quota reached. Resets in 12h", false],
+		["billing exhausted; stream stalled", false],
+		["429 quota exceeded; stream stalled", false],
+		["Provider stopped with: SAFETY", false],
+		["An unknown error occurred", false],
+		["", false],
+	])("preserves downstream transport stall classification: %s", (errorMessage, expected) => {
+		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(expected);
+	});
+
+	it.each(["aborted", "stop"] as const)("does not retry a stalled %s response", (stopReason) => {
+		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason, errorMessage: "stream stalled" }))).toBe(
+			false,
+		);
+	});
+
 	it("matches explicit provider retry guidance", () => {
 		expect(
 			isRetryableAssistantError(
