@@ -41,8 +41,8 @@ import type {
 	SystemMessage,
 	TextContent,
 	ToolResultMessage,
-	UserMessage,
 	Usage,
+	UserMessage,
 } from "@earendil-works/pi-ai/compat";
 import {
 	clampThinkingLevel,
