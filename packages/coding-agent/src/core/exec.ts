@@ -7,8 +7,12 @@ import { spawn } from "node:child_process";
 import { constants as osConstants } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import { waitForChildProcess } from "../utils/child-process.ts";
+import { createExecDiagnostic } from "./exec-diagnostics.ts";
 
-const DEFAULT_EXEC_MAX_BUFFER = Math.min(256 * 1024 * 1024, bufferConstants.MAX_STRING_LENGTH);
+// Downstream default is tighter than upstream's 256 MiB. Callers can still
+// raise maxBuffer. The cap exists so extension exec cannot grow a string until
+// V8 throws from a Socket data handler.
+const DEFAULT_EXEC_MAX_BUFFER = Math.min(16 * 1024 * 1024, bufferConstants.MAX_STRING_LENGTH);
 const FORCE_KILL_DELAY_MS = 5000;
 
 /**
@@ -23,7 +27,7 @@ export interface ExecOptions {
 	cwd?: string;
 	/**
 	 * Combined stdout/stderr byte limit; exceeding it terminates the command with `truncated: true`.
-	 * Nonnegative integer up to the runtime string limit. Default: 256 MiB, capped by that limit.
+	 * Nonnegative integer up to the runtime string limit. Default: 16 MiB, capped by that limit.
 	 */
 	maxBuffer?: number;
 }
@@ -57,6 +61,29 @@ export async function execCommand(
 		throw new RangeError(`maxBuffer must be an integer between 0 and ${bufferConstants.MAX_STRING_LENGTH} bytes`);
 	}
 
+	const diagnostic = createExecDiagnostic(command);
+	let stdoutBytes = 0;
+	let stderrBytes = 0;
+	let killReason: "abort" | "timeout" | "output-limit" | undefined;
+	const diagnosticState = (outputExceeded: boolean) => ({
+		stdoutBytes,
+		stderrBytes,
+		outputExceeded,
+		killReason,
+	});
+	diagnostic?.("start", diagnosticState(false));
+	if (options?.signal?.aborted) {
+		killReason = "abort";
+		diagnostic?.("finish", { ...diagnosticState(false), code: 1, killed: true });
+		return {
+			stdout: "",
+			stderr: "Command aborted before execution",
+			code: 1,
+			killed: true,
+			truncated: false,
+		};
+	}
+
 	const proc = spawn(command, args, {
 		cwd,
 		shell: false,
@@ -87,16 +114,24 @@ export async function execCommand(
 		}, FORCE_KILL_DELAY_MS);
 	};
 
+	const abortProcess = () => {
+		killReason ??= "abort";
+		killProcess();
+	};
+
 	if (options?.signal) {
 		if (options.signal.aborted) {
-			killProcess();
+			abortProcess();
 		} else {
-			options.signal.addEventListener("abort", killProcess, { once: true });
+			options.signal.addEventListener("abort", abortProcess, { once: true });
 		}
 	}
 
 	if (options?.timeout && options.timeout > 0) {
-		timeoutId = setTimeout(killProcess, options.timeout);
+		timeoutId = setTimeout(() => {
+			killReason ??= "timeout";
+			killProcess();
+		}, options.timeout);
 	}
 
 	// Keep only bytes within the combined cap (#11360). Close both pipes on overflow so writing
@@ -110,6 +145,8 @@ export async function execCommand(
 			return data;
 		}
 		truncated = true;
+		killReason ??= "output-limit";
+		diagnostic?.("overflow", diagnosticState(true));
 		proc.stdout?.destroy();
 		proc.stderr?.destroy();
 		killProcess();
@@ -117,11 +154,13 @@ export async function execCommand(
 	};
 
 	proc.stdout?.on("data", (data: Buffer) => {
+		stdoutBytes += data.length;
 		const chunk = takeWithinCap(data);
 		if (chunk) stdout += stdoutDecoder.write(chunk);
 	});
 
 	proc.stderr?.on("data", (data: Buffer) => {
+		stderrBytes += data.length;
 		const chunk = takeWithinCap(data);
 		if (chunk) stderr += stderrDecoder.write(chunk);
 	});
@@ -138,7 +177,7 @@ export async function execCommand(
 	} finally {
 		clearTimeout(timeoutId);
 		clearTimeout(forceKillId);
-		options?.signal?.removeEventListener("abort", killProcess);
+		options?.signal?.removeEventListener("abort", abortProcess);
 	}
 
 	// On truncation, discard any incomplete UTF-8 suffix buffered by either decoder.
@@ -146,16 +185,20 @@ export async function execCommand(
 	if (!truncated) {
 		stdout += stdoutDecoder.end();
 		stderr += stderrDecoder.end();
+	} else {
+		stderr += `\n[pi.exec] Command output exceeded ${maxBuffer} bytes; command terminated and output is incomplete.`;
 	}
 
 	// A signal-killed command has no exit code. Use the shell convention, as the bash tool does, so a
 	// timeout, an abort or a crash does not read as success (#12088).
 	const exitCode = code ?? (proc.signalCode ? 128 + (osConstants.signals[proc.signalCode] ?? 0) : 1);
+	const resultCode = truncated && exitCode === 0 ? 1 : exitCode;
+	diagnostic?.("finish", { ...diagnosticState(truncated), code: resultCode, killed });
 	return {
 		stdout,
 		stderr,
 		// A truncated result must never read as success.
-		code: truncated && exitCode === 0 ? 1 : exitCode,
+		code: resultCode,
 		killed,
 		truncated,
 	};
