@@ -35,13 +35,16 @@ import {
 } from "../session-manager.ts";
 import { combineUsage } from "../usage-totals.ts";
 import {
-	computeFileLists,
+	collectFileOperations,
 	createFileOps,
-	extractFileOpsFromMessage,
+	type FileOperationDetails,
 	type FileOperations,
-	formatFileOperations,
+	formatFileOperationDetails,
+	getFileOperationDetails,
+	inheritFileOperationDetails,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	serializeConversation,
+	stripFileOperationTags,
 } from "./utils.ts";
 
 // ============================================================================
@@ -49,11 +52,9 @@ import {
 // ============================================================================
 
 /** Details stored in CompactionEntry.details for file tracking */
-export interface CompactionDetails {
+export interface CompactionDetails extends Partial<FileOperationDetails> {
 	readFiles: string[];
 	modifiedFiles: string[];
-	/** Structured extension compactions may opt into Pi's file-operation carryover. */
-	fileOpsVersion?: 1;
 }
 
 /**
@@ -73,20 +74,12 @@ function extractFileOperations(
 			// fromHook field kept for session file compatibility
 			const details = prevCompaction.details as CompactionDetails;
 			if (!prevCompaction.fromHook || details.fileOpsVersion === 1) {
-				if (Array.isArray(details.readFiles)) {
-					for (const f of details.readFiles) fileOps.read.add(f);
-				}
-				if (Array.isArray(details.modifiedFiles)) {
-					for (const f of details.modifiedFiles) fileOps.edited.add(f);
-				}
+				inheritFileOperationDetails(details, fileOps);
 			}
 		}
 	}
 
-	// Extract from tool calls in messages
-	for (const msg of messages) {
-		extractFileOpsFromMessage(msg, fileOps);
-	}
+	collectFileOperations(messages, fileOps);
 
 	return fileOps;
 }
@@ -880,7 +873,9 @@ export function prepareCompaction(
 	let previousSummary: string | undefined;
 	let boundaryStart = 0;
 	if (prevCompactionIndex >= 0) {
-		previousSummary = (projectedEntries[prevCompactionIndex].sourceEntry as CompactionEntry).summary;
+		previousSummary = stripFileOperationTags(
+			(projectedEntries[prevCompactionIndex].sourceEntry as CompactionEntry).summary,
+		);
 		// The canonical projection has already selected the previous compaction's retained tail.
 		boundaryStart = prevCompactionIndex + 1;
 	}
@@ -904,15 +899,10 @@ export function prepareCompaction(
 
 	if (messagesToSummarize.length === 0 && turnPrefixMessages.length === 0) return undefined;
 
-	// Extract file operations from edited model-visible messages and the previous compaction.
-	const fileOps = extractFileOperations(messagesToSummarize, sourceEntries, prevCompactionIndex);
-
-	// Also extract file ops from turn prefix if splitting
-	if (cutPoint.isSplitTurn) {
-		for (const msg of turnPrefixMessages) {
-			extractFileOpsFromMessage(msg, fileOps);
-		}
-	}
+	// Correlate over the complete edited visible span, including the retained tail:
+	// a summarized call can have its result on the other side of the cut.
+	const visibleMessages = projectedEntries.slice(boundaryStart).flatMap(getMessagesFromProjectedEntryForCompaction);
+	const fileOps = extractFileOperations(visibleMessages, sourceEntries, prevCompactionIndex);
 
 	return {
 		firstKeptEntryId,
@@ -1044,8 +1034,8 @@ export async function compact(
 	}
 
 	// Compute file lists and append to summary
-	const { readFiles, modifiedFiles } = computeFileLists(fileOps);
-	summary += formatFileOperations(readFiles, modifiedFiles);
+	const details = getFileOperationDetails(fileOps);
+	summary = stripFileOperationTags(summary) + formatFileOperationDetails(details);
 
 	if (!firstKeptEntryId) {
 		throw new Error("First kept entry has no UUID - session may need migration");
@@ -1056,7 +1046,7 @@ export async function compact(
 		firstKeptEntryId,
 		tokensBefore,
 		usage: summaryUsage,
-		details: { readFiles, modifiedFiles } as CompactionDetails,
+		details,
 	};
 }
 

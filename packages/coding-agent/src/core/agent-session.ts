@@ -4215,7 +4215,7 @@ export class AgentSession {
 				}
 				summaryText = result.summary;
 				summaryUsage = result.usage;
-				summaryDetails = {
+				summaryDetails = result.fileOperationDetails ?? {
 					readFiles: result.readFiles || [],
 					modifiedFiles: result.modifiedFiles || [],
 				};
