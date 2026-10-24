@@ -199,9 +199,13 @@ After navigation with summary:
 
 ### Cumulative File Tracking
 
-Default compaction and branch summarization track files cumulatively. Both extract file operations from tool calls in the messages being summarized. Compaction also carries file lists from the previous Pi-generated compaction. Branch summarization carries file lists from Pi-generated branch summaries in the entries it summarizes.
+Default compaction and branch summarization correlate tool calls with results by unique `toolCallId` and matching tool name. Only successful `read`/`read_skill` calls enter `readFiles`. Nested operations use their own `ok`/`error`/`unfinished` status, independently of parent status. Missing or ambiguous outcomes never establish success. Compaction uses the complete edited visible span, including retained messages, so correlation survives a cut; omitted raw history is not rescanned. Branch summaries retain bounded tool-result evidence rather than treating calls as completed work.
 
-File tracking therefore accumulates across default compactions and nested default branch summaries. Pi does not automatically carry file lists from extension-generated summaries whose `fromHook` field is `true`; extensions manage their own `details` format.
+`fileOpsVersion: 1` remains the structured extension carryover opt-in. `fileOpsOutcomeVersion: 2` separately identifies verified outcome semantics. Old `readFiles` lists without outcome version 2 become `unverifiedReadFiles`; old modifications become `possiblyModifiedFiles`. Pi never uses current file existence to infer a historical successful read.
+
+The shared `getFileOperationDetails(fileOps)` and `formatFileOperationDetails(details)` helpers produce the metadata and machine-readable summary sections. Successful returned reads are historical and may be partial; they do not establish full reading or current existence. Failed and absent-result reads go to `failedReadFiles` and `unconfirmedReadFiles` (each capped at 20). Failed or absent-result writes/edits go to `possiblyModifiedFiles` because mutations can persist before an error or abort. `modifiedFiles` requires a successful write/edit. Diagnostic and uncertainty sections are not successful file lists.
+
+Outcome-versioned details accumulate across compactions and branch summaries. Structured extension summaries are inherited only when they opt in with `fileOpsVersion: 1`; arbitrary extension details remain private. Extensions should use preparation's authoritative file operations and the shared helpers, not scan assistant tool arguments again. Generated file sections are removed from inherited model summaries and regenerated from metadata; fenced examples are preserved.
 
 ### BranchSummaryEntry Structure
 
@@ -280,8 +284,8 @@ Before summarization, messages are serialized to text via [`serializeConversatio
 ```
 [User]: What they said
 [Assistant]: Response text
-[Assistant tool calls]: read(path="foo.ts"); edit(path="bar.ts", ...)
-[Tool result]: Output from tool
+[Assistant tool calls]: read(path="foo.ts") [id="call-1"]; edit(path="bar.ts", ...) [id="call-2"]
+[Tool result id="call-1" tool="read" isError=false]: Output from tool
 ```
 
 This prevents the model from treating it as a conversation to continue.
@@ -349,7 +353,7 @@ pi.on("session_before_compact", async (event, ctx) => {
   // [User]: message text
   // [Assistant]: response text
   // [Assistant tool calls]: read(path="..."); bash(command="...")
-  // [Tool result]: output text
+  // [Tool result id="..." tool="..." isError=false]: output text
 
   // Now send to your model for summarization
   const { summary, usage } = await myModel.summarize(conversationText);

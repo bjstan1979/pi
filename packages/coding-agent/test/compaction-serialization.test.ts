@@ -18,7 +18,7 @@ describe("serializeConversation", () => {
 
 		const result = serializeConversation(messages);
 
-		expect(result).toContain("[Tool result]:");
+		expect(result).toContain('[Tool result id="tc1" tool="read" isError=false]:');
 		expect(result).toContain("[... 3000 more characters truncated]");
 		expect(result).not.toContain("x".repeat(3000));
 		// First 2000 chars should be present
@@ -40,7 +40,7 @@ describe("serializeConversation", () => {
 
 		const result = serializeConversation(messages);
 
-		expect(result).toBe(`[Tool result]: ${shortContent}`);
+		expect(result).toBe(`[Tool result id="tc1" tool="read" isError=false]: ${shortContent}`);
 		expect(result).not.toContain("truncated");
 	});
 
@@ -104,6 +104,6 @@ describe("serializeConversation", () => {
 
 		const result = serializeConversation(messages);
 
-		expect(result).toBe('[Assistant]: visible reply\n\n[Assistant tool calls]: read(path="a.ts")');
+		expect(result).toBe('[Assistant]: visible reply\n\n[Assistant tool calls]: read(path="a.ts") [id="tc1"]');
 	});
 });

@@ -23,13 +23,16 @@ import {
 } from "../session-manager.ts";
 import { completeSummarization, estimateTokens, getSummarizationFailure } from "./compaction.ts";
 import {
-	computeFileLists,
+	collectFileOperations,
 	createFileOps,
-	extractFileOpsFromMessage,
+	type FileOperationDetails,
 	type FileOperations,
-	formatFileOperations,
+	formatFileOperationDetails,
+	getFileOperationDetails,
+	inheritFileOperationDetails,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	serializeConversation,
+	stripFileOperationTags,
 } from "./utils.ts";
 
 // ============================================================================
@@ -41,12 +44,13 @@ export interface BranchSummaryResult {
 	usage?: Usage;
 	readFiles?: string[];
 	modifiedFiles?: string[];
+	fileOperationDetails?: FileOperationDetails;
 	aborted?: boolean;
 	error?: string;
 }
 
 /** Details stored in BranchSummaryEntry.details for file tracking */
-export interface BranchSummaryDetails {
+export interface BranchSummaryDetails extends Partial<FileOperationDetails> {
 	readFiles: string[];
 	modifiedFiles: string[];
 }
@@ -56,7 +60,7 @@ export type { FileOperations } from "./utils.ts";
 export interface BranchPreparation {
 	/** Messages extracted for summarization, in chronological order */
 	messages: AgentMessage[];
-	/** File operations extracted from tool calls */
+	/** File operations correlated with results, including uncertain attempts. */
 	fileOps: FileOperations;
 	/** Total estimated tokens in messages */
 	totalTokens: number;
@@ -163,20 +167,35 @@ export function collectEntriesForBranchSummary(
  */
 function getMessageFromEntry(entry: SessionEntry, edit?: ContextEditEntry): AgentMessage | undefined {
 	switch (entry.type) {
-		case "message":
-			// Skip tool results - context is in assistant's tool call
-			if (entry.message.role === "toolResult") return undefined;
-			return edit ? projectContextEntry(entry, edit)[0] : entry.message;
+		case "message": {
+			// Context edits hide or replace the entry. Keep a bounded tool-result
+			// snippet so branch summaries retain outcome evidence without the full output.
+			const message = edit ? projectContextEntry(entry, edit)[0] : entry.message;
+			if (!message) return undefined;
+			if (message.role === "toolResult") {
+				return {
+					...message,
+					content: [
+						{ type: "text", text: contentText(message.content, "").slice(0, 600) || "(no text output)" },
+					],
+				};
+			}
+			return message;
+		}
 
 		case "custom_message":
 			if (edit) return projectContextEntry(entry, edit)[0];
 			return createCustomMessage(entry.customType, entry.content, entry.display, entry.details, entry.timestamp);
 
 		case "branch_summary":
-			return createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp);
+			return createBranchSummaryMessage(stripFileOperationTags(entry.summary), entry.fromId, entry.timestamp);
 
 		case "compaction":
-			return createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp);
+			return createCompactionSummaryMessage(
+				stripFileOperationTags(entry.summary),
+				entry.tokensBefore,
+				entry.timestamp,
+			);
 
 		// These don't contribute to conversation content
 		case "thinking_level_change":
@@ -208,19 +227,11 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 
 	// First pass: collect file ops from ALL entries (even if they don't fit in token budget)
 	// This ensures we capture cumulative file tracking from nested branch summaries
-	// Only extract from pi-generated summaries (fromHook !== true), not extension-generated ones
+	// Structured extension summaries must explicitly opt into the shared contract.
 	for (const entry of entries) {
-		if (entry.type === "branch_summary" && !entry.fromHook && entry.details) {
+		if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.details) {
 			const details = entry.details as BranchSummaryDetails;
-			if (Array.isArray(details.readFiles)) {
-				for (const f of details.readFiles) fileOps.read.add(f);
-			}
-			if (Array.isArray(details.modifiedFiles)) {
-				// Modified files go into both edited and written for proper deduplication
-				for (const f of details.modifiedFiles) {
-					fileOps.edited.add(f);
-				}
-			}
+			if (!entry.fromHook || details.fileOpsVersion === 1) inheritFileOperationDetails(details, fileOps);
 		}
 	}
 
@@ -229,15 +240,16 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 	for (const entry of entries) {
 		if (entry.type === "context_edit") edits.set(entry.targetId, entry);
 	}
+	collectFileOperations(
+		entries.flatMap((entry) => (entry.type === "message" ? [entry.message] : [])),
+		fileOps,
+	);
 
 	// Second pass: walk from newest to oldest, adding messages until token budget
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
 		const message = getMessageFromEntry(entry, edits.get(entry.id));
 		if (!message) continue;
-
-		// Extract file ops from assistant messages (tool calls)
-		extractFileOpsFromMessage(message, fileOps);
 
 		const tokens = estimateTokens(message);
 
@@ -387,13 +399,15 @@ export async function generateBranchSummary(
 	summary = BRANCH_SUMMARY_PREAMBLE + summary;
 
 	// Compute file lists and append to summary
-	const { readFiles, modifiedFiles } = computeFileLists(fileOps);
-	summary += formatFileOperations(readFiles, modifiedFiles);
+	const fileOperationDetails = getFileOperationDetails(fileOps);
+	const { readFiles, modifiedFiles } = fileOperationDetails;
+	summary = stripFileOperationTags(summary) + formatFileOperationDetails(fileOperationDetails);
 
 	return {
 		summary: summary || "No summary generated",
 		usage: response.usage,
 		readFiles,
 		modifiedFiles,
+		fileOperationDetails,
 	};
 }

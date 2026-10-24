@@ -1,6 +1,7 @@
+import { basename, dirname, extname, join } from "node:path";
 import type { ImageContent, ModelImageResizeOptions, TextContent } from "@earendil-works/pi-ai";
 import { constants } from "fs";
-import { access as fsAccess, open as fsOpen, readFile as fsReadFile } from "fs/promises";
+import { access as fsAccess, open as fsOpen, opendir as fsOpendir, readFile as fsReadFile } from "fs/promises";
 import { type Static, Type } from "typebox";
 import { TextDecoder } from "util";
 import { processImage } from "../../utils/image-process.ts";
@@ -63,6 +64,14 @@ export interface ReadOperations {
 	 * the signal aborts; the read tool also stops consuming the stream then.
 	 */
 	createReadStream?: (absolutePath: string, options: { signal?: AbortSignal }) => AsyncIterable<Uint8Array>;
+	/** Stream directory entries for missing-file hints. Names must be basenames, not paths.
+	 * Optional: custom operations without this method never query the local directory for hints.
+	 * The consumer stops after 1000 entries or 5 candidates and closes the iterator.
+	 */
+	listDirectory?: (
+		absolutePath: string,
+		signal?: AbortSignal,
+	) => AsyncIterable<{ name: string; isDirectory: boolean }>;
 }
 
 const defaultReadOperations: ReadOperations = {
@@ -70,6 +79,12 @@ const defaultReadOperations: ReadOperations = {
 	createReadStream: readLocalFileChunks,
 	access: (path) => fsAccess(path, constants.R_OK),
 	detectImageMimeType: detectSupportedImageMimeTypeFromFile,
+	async *listDirectory(path) {
+		const directory = await fsOpendir(path);
+		for await (const entry of directory) {
+			yield { name: entry.name, isDirectory: entry.isDirectory() };
+		}
+	},
 };
 
 /**
@@ -88,6 +103,51 @@ async function* readLocalFileChunks(path: string): AsyncIterable<Uint8Array> {
 		yield* handle.createReadStream({ end, autoClose: false });
 	} finally {
 		await handle.close();
+	}
+}
+
+/** Best-effort hints only: preserve the original error object, code, and message prefix. */
+async function enrichMissingReadError(
+	error: unknown,
+	absolutePath: string,
+	ops: ReadOperations,
+	signal?: AbortSignal,
+): Promise<void> {
+	if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT" || signal?.aborted) return;
+	const directory = dirname(absolutePath);
+	const requestedName = basename(absolutePath);
+	const stem = requestedName.slice(0, requestedName.length - extname(requestedName).length).toLowerCase();
+	const candidates = new Set<string>();
+	try {
+		if (ops.listDirectory) {
+			let scanned = 0;
+			for await (const entry of ops.listDirectory(directory, signal)) {
+				if (signal?.aborted) return;
+				const name = entry.name;
+				if (
+					!entry.isDirectory &&
+					name !== requestedName &&
+					name !== "." &&
+					name !== ".." &&
+					basename(name) === name &&
+					name.slice(0, name.length - extname(name).length).toLowerCase() === stem
+				) {
+					candidates.add(join(directory, name));
+				}
+				if (++scanned >= 1000 || candidates.size >= 5) break;
+			}
+		}
+	} catch {
+		// Directory lookup is optional; never replace the original read failure.
+	}
+	if (signal?.aborted) return;
+	const hint = candidates.size
+		? `Same-stem candidates in ${JSON.stringify(directory)} (bounded search; not read): ${[...candidates].sort().map((candidate) => JSON.stringify(candidate)).join(", ")}. Verify the intended path before retrying.`
+		: `No same-stem candidates found in the bounded search of ${JSON.stringify(directory)}. Use ls or find to locate the intended file or check its parent directory, then retry read.`;
+	try {
+		error.message += `\n[Read recovery for ${JSON.stringify(absolutePath)}: ${hint}]`;
+	} catch {
+		// A frozen/custom error must still be returned unchanged.
 	}
 }
 
@@ -263,8 +323,9 @@ export function createReadToolDefinition(
 					signal?.addEventListener("abort", onAbort, { once: true });
 
 					(async () => {
+						let absolutePath: string | undefined;
 						try {
-							const absolutePath = await resolveReadPathAsync(path, ctx?.cwd || cwd);
+							absolutePath = await resolveReadPathAsync(path, ctx?.cwd || cwd);
 							if (aborted) return;
 							// Check if file exists and is readable.
 							await ops.access(absolutePath);
@@ -346,7 +407,10 @@ export function createReadToolDefinition(
 							if (aborted) return;
 							signal?.removeEventListener("abort", onAbort);
 							resolve({ content, details });
-						} catch (error: any) {
+						} catch (error: unknown) {
+							if (!aborted && absolutePath) {
+								await enrichMissingReadError(error, absolutePath, ops, signal);
+							}
 							signal?.removeEventListener("abort", onAbort);
 							if (!aborted) reject(error);
 						}
