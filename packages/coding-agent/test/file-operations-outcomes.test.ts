@@ -82,6 +82,14 @@ describe("outcome-correlated file operations", () => {
 		expect(details.unconfirmedReadFiles).toEqual(["exists.ts"]);
 	});
 
+	it("does not treat a malformed result without explicit isError=false as success", () => {
+		const malformed = result("x", "read");
+		Reflect.deleteProperty(malformed, "isError");
+		const details = detailsFor([call("x", "read", "not-proven"), malformed]);
+		expect(details.readFiles).toEqual([]);
+		expect(details.unconfirmedReadFiles).toEqual(["not-proven"]);
+	});
+
 	it("rejects ambiguous duplicate call IDs and duplicate results", () => {
 		for (const messages of [
 			[call("x", "read", "a"), call("x", "read", "b"), result("x", "read")],

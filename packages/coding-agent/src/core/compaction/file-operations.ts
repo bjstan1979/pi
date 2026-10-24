@@ -69,7 +69,7 @@ export function collectFileOperations(
 			recordFileOperation(
 				call.name,
 				call.arguments,
-				result ? (result.isError ? "error" : "ok") : "unfinished",
+				result?.isError === false ? "ok" : result?.isError === true ? "error" : "unfinished",
 				fileOps,
 			);
 		}
