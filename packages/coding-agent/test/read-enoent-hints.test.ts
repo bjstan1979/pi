@@ -87,7 +87,7 @@ describe("read ENOENT recovery hints", () => {
 		expect(operations.readFile).not.toHaveBeenCalled();
 	});
 
-	it("uses injected remote candidates and preserves error identity, code, and message prefix", async () => {
+	it("uses injected remote candidates and preserves error identity, code, and the labelled diagnostic", async () => {
 		const original = missingError();
 		const operations = remoteOperations(original);
 		const listDirectory = vi.fn(async function* (path: string, signal?: AbortSignal) {
@@ -102,7 +102,8 @@ describe("read ENOENT recovery hints", () => {
 		const error = await readError(directory, "remote.ts", operations);
 		expect(error).toBe(original);
 		expect(error.code).toBe("ENOENT");
-		expect(error.message.startsWith("ENOENT: original read failure\n")).toBe(true);
+		expect(error.message.startsWith("ENOENT: Read failed: file or parent directory does not exist.\n")).toBe(true);
+		expect(error.message).toContain('System diagnostic (not a suggested path): "ENOENT: original read failure"');
 		expect(error.message).toContain(JSON.stringify(join(directory, "remote.tsx")));
 		expect(error.message).toContain(JSON.stringify(join(directory, "REMOTE.js")));
 		expect(error.message).not.toContain("remote.jsx");
@@ -112,7 +113,7 @@ describe("read ENOENT recovery hints", () => {
 		expect(operations.access).toHaveBeenCalledOnce();
 	});
 
-	it.each(["EACCES", "EPERM", "EISDIR"])("does not enrich %s", async (code) => {
+	it.each(["EACCES", "EPERM", "EISDIR"])("does not search for candidates on %s", async (code) => {
 		const original = missingError(code);
 		const operations = remoteOperations(original);
 		operations.listDirectory = vi.fn(async function* () {
@@ -120,7 +121,8 @@ describe("read ENOENT recovery hints", () => {
 		});
 		const error = await readError(directory, "missing.ts", operations);
 		expect(error).toBe(original);
-		expect(error.message).toBe(`${code}: original read failure`);
+		expect(error.message).toContain(`System diagnostic (not a suggested path): "${code}: original read failure"`);
+		expect(error.message).not.toContain("Read recovery");
 		expect(operations.listDirectory).not.toHaveBeenCalled();
 	});
 
