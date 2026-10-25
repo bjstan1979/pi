@@ -75,13 +75,13 @@ const defaultReadOperations: ReadOperations = {
 	},
 };
 
-/** Best-effort hints only: preserve the original error object, code, and message prefix. */
+/** Best-effort hints only; formatting is deferred until cancellation has been checked. */
 async function enrichMissingReadError(
 	error: unknown,
 	absolutePath: string,
 	ops: ReadOperations,
 	signal?: AbortSignal,
-): Promise<void> {
+): Promise<string | undefined> {
 	if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT" || signal?.aborted) return;
 	const directory = dirname(absolutePath);
 	const requestedName = basename(absolutePath);
@@ -116,8 +116,27 @@ async function enrichMissingReadError(
 				.map((candidate) => JSON.stringify(candidate))
 				.join(", ")}. Verify the intended path before retrying.`
 		: `No same-stem candidates found in the bounded search of ${JSON.stringify(directory)}. Use ls or find to locate the intended file or check its parent directory, then retry read.`;
+	return `\n[Read recovery for ${JSON.stringify(absolutePath)}: ${hint}]`;
+}
+
+/** Label the attempted path and low-level diagnostic, never imply a replacement path. */
+function clarifyReadError(error: unknown, requestedPath: string, absolutePath: string, recovery?: string): void {
+	if (!(error instanceof Error) || !("code" in error) || typeof error.code !== "string") return;
+	const reasons: Record<string, string> = {
+		ENOENT: "file or parent directory does not exist",
+		EACCES: "permission denied",
+		EPERM: "operation not permitted",
+		EISDIR: "cannot read a directory as a file",
+		ENOTDIR: "a path component is not a directory",
+		ELOOP: "too many symbolic links while resolving the path",
+	};
+	const reason = Object.hasOwn(reasons, error.code) ? reasons[error.code] : undefined;
+	if (!reason) return;
+	const lines = [`${error.code}: Read failed: ${reason}.`, `Requested path: ${JSON.stringify(requestedPath)}`];
+	if (requestedPath !== absolutePath) lines.push(`Resolved path: ${JSON.stringify(absolutePath)}`);
+	lines.push(`System diagnostic (not a suggested path): ${JSON.stringify(error.message)}`);
 	try {
-		error.message += `\n[Read recovery for ${JSON.stringify(absolutePath)}: ${hint}]`;
+		error.message = lines.join("\n") + (recovery ?? "");
 	} catch {
 		// A frozen/custom error must still be returned unchanged.
 	}
@@ -273,7 +292,8 @@ export function createReadToolDefinition(
 							resolve({ content, details });
 						} catch (error: unknown) {
 							if (!aborted && absolutePath) {
-								await enrichMissingReadError(error, absolutePath, ops, signal);
+								const recovery = await enrichMissingReadError(error, absolutePath, ops, signal);
+								if (!aborted) clarifyReadError(error, path, absolutePath, recovery);
 							}
 							signal?.removeEventListener("abort", onAbort);
 							if (!aborted) reject(error);
