@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
 import { access as fsAccess } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
+import { resolve } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { spawn } from "child_process";
 import { type Static, Type } from "typebox";
@@ -39,6 +40,12 @@ function resolveTimeoutMs(timeout: number | undefined): number | undefined {
 
 const bashSchema = Type.Object({
 	command: Type.String({ description: "Shell command to execute" }),
+	cwd: Type.Optional(
+		Type.String({
+			description:
+				"Working directory for this call only (relative to the session directory, or absolute). Use an existing absolute path to recover from a missing session directory.",
+		}),
+	),
 	timeout: Type.Optional(Type.Number({ description: "Timeout in seconds (optional, no default timeout)" })),
 });
 
@@ -64,7 +71,7 @@ const bashOutputSchema = Type.Object({
 export type BashToolOutput = Static<typeof bashOutputSchema>;
 
 export interface BashToolDetails {
-	truncation?: TruncationResult;
+	truncation?: Omit<TruncationResult, "content">;
 	fullOutputPath?: string;
 	spillSummary?: string;
 }
@@ -105,8 +112,12 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 			const shellConfig = resolveShellConfig();
 			try {
 				await fsAccess(cwd, constants.F_OK);
-			} catch {
-				throw new Error(`Working directory does not exist: ${cwd}\nCannot execute ${shellName} commands.`);
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException).code;
+				const reason = code === "ENOENT" ? "Working directory does not exist" : "Working directory is inaccessible";
+				throw new Error(
+					`${reason}: ${cwd}${code ? ` (${code})` : ""}\nCannot execute ${shellName} commands. The command has not run. Retry with cwd set to an existing absolute directory; a cd command cannot recover a missing startup directory. This override does not change the session directory.`,
+				);
 			}
 
 			const commandFromStdin = shellConfig.commandTransport === "stdin";
@@ -253,7 +264,7 @@ export function createShellToolDefinition(
 	return {
 		name: config.name,
 		label: config.label,
-		description: `Execute a ${config.shellName} command in the current working directory. Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.`,
+		description: `Execute a ${config.shellName} command in the current working directory. Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds or an explicit cwd for this call only.`,
 		promptSnippet: config.promptSnippet,
 		promptGuidelines: exposeSessionEnvironment && config.promptGuidelines ? [...config.promptGuidelines] : undefined,
 		parameters: bashSchema,
@@ -261,7 +272,7 @@ export function createShellToolDefinition(
 		constrainedSampling: { type: "json_schema", strict: "prefer" },
 		async execute(
 			_toolCallId,
-			{ command, timeout }: { command: string; timeout?: number },
+			{ command, timeout, cwd: executionCwd }: BashToolInput,
 			signal?: AbortSignal,
 			onUpdate?,
 			ctx?: ExtensionContext,
@@ -269,7 +280,7 @@ export function createShellToolDefinition(
 			const resolvedCommand = commandPrefix ? `${commandPrefix}\n${command}` : command;
 			const spawnContext = resolveSpawnContext(
 				resolvedCommand,
-				ctx?.cwd || cwd,
+				executionCwd === undefined ? ctx?.cwd || cwd : resolve(ctx?.cwd || cwd, executionCwd),
 				spawnHook,
 				exposeSessionEnvironment,
 				ctx,
@@ -285,10 +296,11 @@ export function createShellToolDefinition(
 				updateDirty = false;
 				lastUpdateAt = Date.now();
 				const snapshot = output.snapshot({ persistIfTruncated: true });
+				const { content: _content, ...metadata } = snapshot.truncation;
 				onUpdate({
 					content: [{ type: "text", text: snapshot.content || "" }],
 					details: {
-						truncation: snapshot.truncation.truncated ? snapshot.truncation : undefined,
+						truncation: snapshot.truncation.truncated ? metadata : undefined,
 						fullOutputPath: snapshot.fullOutputPath,
 						spillSummary: snapshot.spillSummary,
 					},
@@ -342,8 +354,9 @@ export function createShellToolDefinition(
 				let text = snapshot.content || emptyText;
 				let details: BashToolDetails | undefined;
 				if (truncation.truncated) {
+					const { content: _content, ...metadata } = truncation;
 					details = {
-						truncation,
+						truncation: metadata,
 						fullOutputPath: snapshot.fullOutputPath,
 						spillSummary: snapshot.spillSummary,
 					};
