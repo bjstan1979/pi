@@ -11,6 +11,7 @@ import { getHeapStatistics } from "node:v8";
 import OpenAI from "openai";
 import { describe, expect, it } from "vitest";
 import {
+	formatErrorWithCauses,
 	formatProviderError,
 	MAX_PROVIDER_ERROR_BODY_CHARS,
 	normalizeProviderError,
@@ -18,6 +19,29 @@ import {
 	withCauseDetail,
 } from "../src/utils/error-body.ts";
 import { collectGarbage } from "./memory-helpers.ts";
+
+describe("formatErrorWithCauses", () => {
+	it("preserves nested transport evidence and socket metadata", () => {
+		const socket = Object.assign(new Error("connect refused"), {
+			code: "ECONNREFUSED",
+			syscall: "connect",
+			address: "127.0.0.1",
+			port: 8044,
+		});
+		const outer = new TypeError("fetch failed", { cause: socket });
+
+		expect(formatErrorWithCauses(outer)).toBe("fetch failed -> connect refused (ECONNREFUSED, 127.0.0.1:8044)");
+	});
+
+	it("deduplicates repeated causes and bounds traversal", () => {
+		const repeated = new Error("same");
+		const aggregate = new AggregateError(Array.from({ length: 12 }, () => repeated), "many failed", {
+			cause: repeated,
+		});
+
+		expect(formatErrorWithCauses(aggregate)).toBe("many failed -> same");
+	});
+});
 
 describe("normalizeProviderError", () => {
 	it("extracts status and body from a Mistral-shaped error", () => {
