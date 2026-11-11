@@ -175,9 +175,7 @@ function getMessageFromEntry(entry: SessionEntry, edit?: ContextEditEntry): Agen
 			if (message.role === "toolResult") {
 				return {
 					...message,
-					content: [
-						{ type: "text", text: contentText(message.content, "").slice(0, 600) || "(no text output)" },
-					],
+					content: [{ type: "text", text: contentText(message.content, "").slice(0, 600) || "(no text output)" }],
 				};
 			}
 			return message;
