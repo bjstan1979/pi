@@ -56,6 +56,55 @@ export function normalizeProviderError(error: unknown): NormalizedProviderError 
 	} satisfies NormalizedProviderError;
 }
 
+type TransportErrorShape = Error & {
+	code?: unknown;
+	syscall?: unknown;
+	address?: unknown;
+	port?: unknown;
+	errors?: unknown;
+};
+
+/** Render a bounded causal chain, including socket metadata and AggregateError entries. */
+export function formatErrorWithCauses(error: unknown): string {
+	if (!(error instanceof Error)) return safeJsonStringify(error);
+
+	const seen = new Set<string>();
+	const parts: string[] = [];
+	const queue: unknown[] = [error];
+	let visited = 0;
+
+	while (queue.length > 0 && visited < 8) {
+		const current = queue.shift();
+		visited++;
+		if (current instanceof Error) {
+			const shaped = current as TransportErrorShape;
+			let text = current.message || current.name || String(current);
+			const extras: string[] = [];
+			if (typeof shaped.code === "string" && !text.includes(shaped.code)) extras.push(shaped.code);
+			if (typeof shaped.syscall === "string" && !text.includes(shaped.syscall)) extras.push(`syscall: ${shaped.syscall}`);
+			if (typeof shaped.address === "string" && !text.includes(shaped.address)) {
+				const port = typeof shaped.port === "number" || typeof shaped.port === "string" ? `:${shaped.port}` : "";
+				extras.push(`${shaped.address}${port}`);
+			}
+			if (extras.length > 0) text = `${text} (${extras.join(", ")})`;
+			if (!seen.has(text)) {
+				seen.add(text);
+				parts.push(text);
+			}
+			if (Array.isArray(shaped.errors)) queue.push(...shaped.errors);
+			if (shaped.cause !== undefined) queue.push(shaped.cause);
+		} else if (current !== undefined && current !== null) {
+			const text = typeof current === "object" ? safeJsonStringify(current) : String(current);
+			if (!seen.has(text)) {
+				seen.add(text);
+				parts.push(text);
+			}
+		}
+	}
+
+	return parts.length > 0 ? parts.join(" -> ") : error.message || String(error);
+}
+
 const MAX_CAUSE_DEPTH = 5;
 
 /**
