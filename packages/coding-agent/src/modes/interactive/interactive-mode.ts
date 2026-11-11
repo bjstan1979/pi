@@ -2523,6 +2523,7 @@ export class InteractiveMode {
 				})();
 			},
 			getSystemPrompt: () => this.session.systemPrompt,
+			getResolvedAppendSystemPrompt: () => extensionRunner.createContext().getResolvedAppendSystemPrompt(),
 		});
 
 		// Set up the extension shortcut handler on the default editor

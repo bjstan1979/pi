@@ -389,6 +389,13 @@ export interface ExtensionContext {
 	compact(options?: CompactOptions): void;
 	/** Get the current effective system prompt. */
 	getSystemPrompt(): string;
+	/**
+	 * Read the independent append text selected by the resource loader after normal trust resolution.
+	 * Available in session_start and input, without starting a run or applying before_agent_start hooks.
+	 * Does not include the parent prompt or hook overrides. Empty text is a resolved empty source.
+	 * Throws if the host has not wired this API; never guesses a source.
+	 */
+	getResolvedAppendSystemPrompt(): string;
 }
 
 /** Options for {@link ExtensionToolContext.executeTool}. */
@@ -2295,6 +2302,8 @@ export interface ExtensionContextActions {
 	getContextUsage: () => ContextUsage | undefined;
 	compact: (options?: CompactOptions) => void;
 	getSystemPrompt: () => string;
+	/** Independent resource-loader append text; absent hosts fail closed. */
+	getResolvedAppendSystemPrompt?: () => string;
 	getSystemPromptOptions?: () => BuildSystemPromptOptions;
 	/** Backs `ExtensionToolContext.executeTool()`. Without it, nested calls fail. */
 	executeTool?: (
