@@ -142,7 +142,10 @@ async function enrichMissingReadError(
 	}
 	if (signal?.aborted) return;
 	const hint = candidates.size
-		? `Same-stem candidates in ${JSON.stringify(directory)} (bounded search; not read): ${[...candidates].sort().map((candidate) => JSON.stringify(candidate)).join(", ")}. Verify the intended path before retrying.`
+		? `Same-stem candidates in ${JSON.stringify(directory)} (bounded search; not read): ${[...candidates]
+				.sort()
+				.map((candidate) => JSON.stringify(candidate))
+				.join(", ")}. Verify the intended path before retrying.`
 		: `No same-stem candidates found in the bounded search of ${JSON.stringify(directory)}. Use ls or find to locate the intended file or check its parent directory, then retry read.`;
 	return `\n[Read recovery for ${JSON.stringify(absolutePath)}: ${hint}]`;
 }

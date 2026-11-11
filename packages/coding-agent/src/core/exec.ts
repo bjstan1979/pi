@@ -192,7 +192,8 @@ export async function execCommand(
 	// A signal-killed command has no exit code. Use the shell convention, as the bash tool does, so a
 	// timeout, an abort or a crash does not read as success (#12088).
 	const exitCode = code ?? (proc.signalCode ? 128 + (osConstants.signals[proc.signalCode] ?? 0) : 1);
-	const resultCode = truncated && exitCode === 0 ? 1 : exitCode;
+	// A timeout, abort, or truncation we initiated must not read as success, even if the child exited 0.
+	const resultCode = (truncated || killed) && exitCode === 0 ? 1 : exitCode;
 	diagnostic?.("finish", { ...diagnosticState(truncated), code: resultCode, killed });
 	return {
 		stdout,

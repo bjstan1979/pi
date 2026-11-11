@@ -35,9 +35,13 @@ describe("formatErrorWithCauses", () => {
 
 	it("deduplicates repeated causes and bounds traversal", () => {
 		const repeated = new Error("same");
-		const aggregate = new AggregateError(Array.from({ length: 12 }, () => repeated), "many failed", {
-			cause: repeated,
-		});
+		const aggregate = new AggregateError(
+			Array.from({ length: 12 }, () => repeated),
+			"many failed",
+			{
+				cause: repeated,
+			},
+		);
 
 		expect(formatErrorWithCauses(aggregate)).toBe("many failed -> same");
 	});

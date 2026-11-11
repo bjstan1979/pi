@@ -81,7 +81,8 @@ export function formatErrorWithCauses(error: unknown): string {
 			let text = current.message || current.name || String(current);
 			const extras: string[] = [];
 			if (typeof shaped.code === "string" && !text.includes(shaped.code)) extras.push(shaped.code);
-			if (typeof shaped.syscall === "string" && !text.includes(shaped.syscall)) extras.push(`syscall: ${shaped.syscall}`);
+			if (typeof shaped.syscall === "string" && !text.includes(shaped.syscall))
+				extras.push(`syscall: ${shaped.syscall}`);
 			if (typeof shaped.address === "string" && !text.includes(shaped.address)) {
 				const port = typeof shaped.port === "number" || typeof shaped.port === "string" ? `:${shaped.port}` : "";
 				extras.push(`${shaped.address}${port}`);
