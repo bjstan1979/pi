@@ -2,7 +2,7 @@ import { mkdtempSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from "
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { expandPath, resolveReadPath, resolveToCwd } from "../src/core/tools/path-utils.ts";
+import { expandPath, resolveReadPath, resolveReadPathAsync, resolveToCwd } from "../src/core/tools/path-utils.ts";
 
 describe("path-utils", () => {
 	describe("expandPath", () => {
@@ -19,13 +19,6 @@ describe("path-utils", () => {
 		it("should keep tilde-prefixed filenames literal", () => {
 			expect(expandPath("~draft.md")).toBe("~draft.md");
 			expect(expandPath("@~draft.md")).toBe("~draft.md");
-		});
-
-		it("should normalize Unicode spaces", () => {
-			// Non-breaking space (U+00A0) should become regular space
-			const withNBSP = "file\u00A0name.txt";
-			const result = expandPath(withNBSP);
-			expect(result).toBe("file name.txt");
 		});
 	});
 
@@ -45,6 +38,14 @@ describe("path-utils", () => {
 			const cwd = join(tmpdir(), "pi-path-utils-cwd");
 			expect(resolveToCwd("~draft.md", cwd)).toBe(resolve(cwd, "~draft.md"));
 			expect(resolveToCwd("@~draft.md", cwd)).toBe(resolve(cwd, "~draft.md"));
+		});
+
+		it("should keep Unicode spaces literal while still expanding ~ and stripping @", () => {
+			const cwd = "/some/cwd";
+			expect(resolveToCwd("file\u00A0name.txt", cwd)).toBe(resolve(cwd, "file\u00A0name.txt"));
+			expect(resolveToCwd("file\u3000name.txt", cwd)).toBe(resolve(cwd, "file\u3000name.txt"));
+			expect(resolveToCwd("@file\u00A0name.txt", cwd)).toBe(resolve(cwd, "file\u00A0name.txt"));
+			expect(resolveToCwd("~draft\u00A0.md", cwd)).toBe(resolve(cwd, "~draft\u00A0.md"));
 		});
 	});
 
@@ -141,7 +142,7 @@ describe("path-utils", () => {
 			expect(result).toBe(join(tempDir, nfcCurlyName));
 		});
 
-		it("should handle macOS screenshot AM/PM variant with narrow no-break space", () => {
+		it("should handle macOS screenshot AM/PM variant with narrow no-break space", async () => {
 			// macOS uses narrow no-break space (U+202F) before AM/PM in screenshot names
 			const macosName = "Screenshot 2024-01-01 at 10.00.00\u202FAM.png"; // U+202F
 			const userName = "Screenshot 2024-01-01 at 10.00.00 AM.png"; // regular space
@@ -149,11 +150,43 @@ describe("path-utils", () => {
 			// Create file with macOS-style name
 			writeFileSync(join(tempDir, macosName), "content");
 
-			// User provides regular space path
-			const result = resolveReadPath(userName, tempDir);
+			// User provides regular space path. Fallback runs only because the literal path is missing.
+			expect(resolveReadPath(userName, tempDir)).toBe(join(tempDir, macosName));
+			expect(await resolveReadPathAsync(userName, tempDir)).toBe(join(tempDir, macosName));
+		});
 
-			// This works because tryMacOSScreenshotPath() handles this case
-			expect(result).toBe(join(tempDir, macosName));
+		it("should not map a Unicode-space path onto an ASCII-space twin", async () => {
+			writeFileSync(join(tempDir, "file name.txt"), "ascii");
+			writeFileSync(join(tempDir, "file\u00A0name.txt"), "nbsp");
+			writeFileSync(join(tempDir, "ideo name.txt"), "ascii-ideo");
+			writeFileSync(join(tempDir, "ideo\u3000name.txt"), "ideo");
+
+			expect(resolveReadPath("file\u00A0name.txt", tempDir)).toBe(join(tempDir, "file\u00A0name.txt"));
+			expect(await resolveReadPathAsync("file\u00A0name.txt", tempDir)).toBe(join(tempDir, "file\u00A0name.txt"));
+			expect(resolveReadPath("ideo\u3000name.txt", tempDir)).toBe(join(tempDir, "ideo\u3000name.txt"));
+			expect(await resolveReadPathAsync("ideo\u3000name.txt", tempDir)).toBe(join(tempDir, "ideo\u3000name.txt"));
+			expect(resolveReadPath("file name.txt", tempDir)).toBe(join(tempDir, "file name.txt"));
+		});
+
+		it("should not fall back from a missing Unicode-space path to an ASCII twin", async () => {
+			writeFileSync(join(tempDir, "file name.txt"), "ascii");
+
+			expect(resolveReadPath("file\u00A0name.txt", tempDir)).toBe(join(tempDir, "file\u00A0name.txt"));
+			expect(await resolveReadPathAsync("missing\u3000name.txt", tempDir)).toBe(
+				join(tempDir, "missing\u3000name.txt"),
+			);
+		});
+
+		it("should prefer the literal screenshot path when both space variants exist", async () => {
+			const macosName = "Screenshot 2024-01-01 at 10.00.00\u202FAM.png";
+			const userName = "Screenshot 2024-01-01 at 10.00.00 AM.png";
+			writeFileSync(join(tempDir, macosName), "macos");
+			writeFileSync(join(tempDir, userName), "literal");
+
+			expect(resolveReadPath(userName, tempDir)).toBe(join(tempDir, userName));
+			expect(await resolveReadPathAsync(userName, tempDir)).toBe(join(tempDir, userName));
+			expect(resolveReadPath(macosName, tempDir)).toBe(join(tempDir, macosName));
+			expect(await resolveReadPathAsync(macosName, tempDir)).toBe(join(tempDir, macosName));
 		});
 
 		it("should handle macOS screenshot lowercase am/pm variant (en_AU locale)", () => {
