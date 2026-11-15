@@ -74,14 +74,10 @@ function getLineEndingAt(content: string, offset: number): "\r\n" | "\n" | "\r" 
  * - Normalize Unicode dashes/hyphens to ASCII hyphen
  * - Normalize special Unicode spaces to regular space
  */
-export function normalizeForFuzzyMatch(text: string): string {
+/** Length-preserving folds applied after NFKC and per-line trimEnd. */
+function applyFuzzyCharacterMap(text: string): string {
 	return (
 		text
-			.normalize("NFKC")
-			// Strip trailing whitespace per line
-			.split("\n")
-			.map((line) => line.trimEnd())
-			.join("\n")
 			// Smart single quotes → '
 			.replace(/[\u2018\u2019\u201A\u201B]/g, "'")
 			// Smart double quotes → "
@@ -94,6 +90,17 @@ export function normalizeForFuzzyMatch(text: string): string {
 			// U+00A0 NBSP, U+2002-U+200A various spaces, U+202F narrow NBSP,
 			// U+205F medium math space, U+3000 ideographic space
 			.replace(/[\u00A0\u2002-\u200A\u202F\u205F\u3000]/g, " ")
+	);
+}
+
+export function normalizeForFuzzyMatch(text: string): string {
+	return applyFuzzyCharacterMap(
+		text
+			.normalize("NFKC")
+			// Strip trailing whitespace per line
+			.split("\n")
+			.map((line) => line.trimEnd())
+			.join("\n"),
 	);
 }
 
@@ -287,10 +294,31 @@ export function fuzzyFindText(content: string, oldText: string): FuzzyMatchResul
 	};
 }
 
-function countOccurrences(content: string, oldText: string): number {
-	const fuzzyContent = normalizeForFuzzyMatch(content);
-	const fuzzyOldText = normalizeForFuzzyMatch(oldText);
-	return fuzzyContent.split(fuzzyOldText).length - 1;
+/** Non-overlapping count, the same occurrences `indexOf` can select. An empty needle is not a match. */
+function countNonOverlapping(content: string, needle: string): number {
+	if (needle.length === 0) return 0;
+	let count = 0;
+	let from = 0;
+	while (from <= content.length) {
+		const index = content.indexOf(needle, from);
+		if (index === -1) return count;
+		count++;
+		from = index + needle.length;
+	}
+	return count;
+}
+
+function assertDisjointMatches(matches: MatchedEdit[], path: string): void {
+	const sorted = [...matches].sort((a, b) => a.matchIndex - b.matchIndex);
+	for (let i = 1; i < sorted.length; i++) {
+		const previous = sorted[i - 1];
+		const current = sorted[i];
+		if (previous.matchIndex + previous.matchLength > current.matchIndex) {
+			throw new Error(
+				`edits[${previous.editIndex}] and edits[${current.editIndex}] overlap in ${path}. Merge them into one edit or target disjoint regions.`,
+			);
+		}
+	}
 }
 
 function getNotFoundError(path: string, editIndex: number, totalEdits: number): Error {
@@ -331,14 +359,242 @@ function getNoChangeError(path: string, totalEdits: number): Error {
 	return new Error(`No changes made to ${path}. The replacements produced identical content.`);
 }
 
+function editOverlapError(path: string, earlier: number, later: number): Error {
+	return new Error(
+		`edits[${earlier}] and edits[${later}] overlap in ${path}. Merge them into one edit or target disjoint regions.`,
+	);
+}
+
+function spansOverlap(start: number, end: number, otherStart: number, otherEnd: number): boolean {
+	return start < otherEnd && otherStart < end;
+}
+
 /**
- * Apply one or more exact-text replacements to LF-normalized content.
+ * NFKC offset of a source boundary, or null if the cut is not a normalization boundary.
+ * Prefix length is accepted only when `nfkc(left) + nfkc(right) === nfkc(full)`, so a combining
+ * sequence that crosses the cut is not mapped by a wrong length. This is not
+ * `normalizeForFuzzyMatch(prefix).length`: trimEnd would drop spaces that are not trailing
+ * in the full line.
+ */
+function stableNfkcOffset(content: string, offset: number): number | null {
+	if (offset < 0 || offset > content.length) return null;
+	if (offset > 0 && offset < content.length) {
+		const previous = content.charCodeAt(offset - 1);
+		const next = content.charCodeAt(offset);
+		if (previous >= 0xd800 && previous <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) return null;
+	}
+	const left = content.slice(0, offset).normalize("NFKC");
+	const right = content.slice(offset).normalize("NFKC");
+	if (left + right !== content.normalize("NFKC")) return null;
+	return left.length;
+}
+
+/** Map an NFKC offset through the same per-line trimEnd that fuzzy matching applies. */
+function adjustTrimmedOffset(nfkc: string, nfkcOffset: number): number {
+	let removed = 0;
+	let lineStart = 0;
+	for (let index = 0; index <= nfkc.length; index++) {
+		if (index !== nfkc.length && nfkc[index] !== "\n") continue;
+		const line = nfkc.slice(lineStart, index);
+		const trimmedLength = line.trimEnd().length;
+		if (nfkcOffset <= index) {
+			const position = nfkcOffset - lineStart;
+			if (position <= trimmedLength) return nfkcOffset - removed;
+			// Deleted trailing whitespace, or the newline that moves back to the trim point.
+			return lineStart - removed + trimmedLength;
+		}
+		removed += line.length - trimmedLength;
+		lineStart = index + 1;
+	}
+	return nfkcOffset - removed;
+}
+
+/** NFKC characters in [start, end) that survive per-line trimEnd, including covered newlines. */
+function trimSurvivingSlice(nfkc: string, start: number, end: number): string {
+	let surviving = "";
+	let lineStart = 0;
+	for (let index = 0; index <= nfkc.length; index++) {
+		if (index !== nfkc.length && nfkc[index] !== "\n") continue;
+		const line = nfkc.slice(lineStart, index);
+		const trimmedLength = line.trimEnd().length;
+		const segmentStart = Math.max(start, lineStart);
+		const segmentEnd = Math.min(end, index);
+		if (segmentStart < segmentEnd) {
+			const localStart = segmentStart - lineStart;
+			const keepEnd = Math.min(segmentEnd - lineStart, trimmedLength);
+			if (localStart < keepEnd) surviving += line.slice(localStart, keepEnd);
+		}
+		if (index < nfkc.length && start <= index && end > index) surviving += "\n";
+		lineStart = index + 1;
+		if (lineStart > end) break;
+	}
+	return surviving;
+}
+
+/**
+ * Map a source span onto `fuzzyContent` without searching for the normalized needle.
+ * A search would retarget a ligature or NBSP hit onto an ASCII twin. Null means the
+ * boundaries are not stable, or the span collapses into trimmed whitespace.
+ */
+function mapSourceSpanToFuzzy(
+	content: string,
+	start: number,
+	end: number,
+	fuzzyContent: string,
+): { start: number; end: number } | null {
+	const nfkcStart = stableNfkcOffset(content, start);
+	const nfkcEnd = stableNfkcOffset(content, end);
+	if (nfkcStart === null || nfkcEnd === null || nfkcEnd < nfkcStart) return null;
+	const nfkc = content.normalize("NFKC");
+	const middle = content.slice(start, end).normalize("NFKC");
+	if (nfkc.slice(nfkcStart, nfkcStart + middle.length) !== middle || nfkcStart + middle.length !== nfkcEnd) {
+		return null;
+	}
+	const fuzzyStart = adjustTrimmedOffset(nfkc, nfkcStart);
+	const fuzzyEnd = adjustTrimmedOffset(nfkc, nfkcEnd);
+	if (fuzzyEnd <= fuzzyStart) return null;
+	const image = applyFuzzyCharacterMap(trimSurvivingSlice(nfkc, nfkcStart, nfkcEnd));
+	if (fuzzyContent.slice(fuzzyStart, fuzzyEnd) !== image) return null;
+	return { start: fuzzyStart, end: fuzzyEnd };
+}
+
+interface FuzzyLineGroup {
+	startLine: number;
+	endLine: number;
+	sourceStart: number;
+	sourceEnd: number;
+	fuzzyStart: number;
+	fuzzyEnd: number;
+	edits: MatchedEdit[];
+}
+
+function groupFuzzyEditsByLine(
+	originalLines: LineSpan[],
+	fuzzyLines: LineSpan[],
+	fuzzyMatches: MatchedEdit[],
+): FuzzyLineGroup[] {
+	const groups: FuzzyLineGroup[] = [];
+	const sorted = [...fuzzyMatches].sort((left, right) => left.matchIndex - right.matchIndex);
+	for (const edit of sorted) {
+		const range = getReplacementLineRange(fuzzyLines, edit);
+		const current = groups[groups.length - 1];
+		if (current && range.startLine < current.endLine) {
+			current.endLine = Math.max(current.endLine, range.endLine);
+			current.sourceEnd = originalLines[current.endLine - 1].end;
+			current.fuzzyEnd = fuzzyLines[current.endLine - 1].end;
+			current.edits.push(edit);
+			continue;
+		}
+		groups.push({
+			startLine: range.startLine,
+			endLine: range.endLine,
+			sourceStart: originalLines[range.startLine].start,
+			sourceEnd: originalLines[range.endLine - 1].end,
+			fuzzyStart: fuzzyLines[range.startLine].start,
+			fuzzyEnd: fuzzyLines[range.endLine - 1].end,
+			edits: [edit],
+		});
+	}
+	return groups;
+}
+
+function sourceLineStart(originalLines: LineSpan[], fuzzyLines: LineSpan[], edit: MatchedEdit): number {
+	return originalLines[getReplacementLineRange(fuzzyLines, edit).startLine].start;
+}
+
+/**
+ * Fold exact spans that sit on a fuzzy writeback line into that line's normalized replacements.
+ * The exact span is mapped from its source offsets. It is not looked up again in the normalized
+ * text. A real character overlap, or a span that cannot be separated from a normalized grapheme,
+ * is rejected. Other exact spans stay source splices, so untouched bytes are not rewritten.
+ */
+function mergeDisjointExactIntoFuzzy(
+	content: string,
+	fuzzyContent: string,
+	exactMatches: MatchedEdit[],
+	fuzzyMatches: MatchedEdit[],
+	path: string,
+): { standalone: TextReplacement[]; fuzzyReplacements: TextReplacement[] } {
+	const originalLines = getLineSpans(content);
+	const fuzzyLines = getLineSpans(fuzzyContent);
+	if (originalLines.length !== fuzzyLines.length) {
+		throw new Error("Cannot preserve unchanged lines because the base content has a different line count.");
+	}
+	const groups = groupFuzzyEditsByLine(originalLines, fuzzyLines, fuzzyMatches);
+	const standalone: TextReplacement[] = [];
+	const merged: TextReplacement[] = fuzzyMatches.map(({ matchIndex, matchLength, newText }) => ({
+		matchIndex,
+		matchLength,
+		newText,
+	}));
+	const mergedExacts: Array<{ edit: MatchedEdit; start: number; end: number }> = [];
+
+	for (const exact of exactMatches) {
+		const exactEnd = exact.matchIndex + exact.matchLength;
+		const group = groups.find((candidate) =>
+			spansOverlap(exact.matchIndex, exactEnd, candidate.sourceStart, candidate.sourceEnd),
+		);
+		if (!group) {
+			standalone.push({ matchIndex: exact.matchIndex, matchLength: exact.matchLength, newText: exact.newText });
+			continue;
+		}
+		const contained = exact.matchIndex >= group.sourceStart && exactEnd <= group.sourceEnd;
+		const mapped = contained ? mapSourceSpanToFuzzy(content, exact.matchIndex, exactEnd, fuzzyContent) : null;
+		const inside = mapped !== null && mapped.start >= group.fuzzyStart && mapped.end <= group.fuzzyEnd;
+		const fuzzyHit =
+			mapped === null
+				? undefined
+				: group.edits.find((fuzzy) =>
+						spansOverlap(mapped.start, mapped.end, fuzzy.matchIndex, fuzzy.matchIndex + fuzzy.matchLength),
+					);
+		const exactHit =
+			mapped === null
+				? undefined
+				: mergedExacts.find((other) => spansOverlap(mapped.start, mapped.end, other.start, other.end));
+		if (contained && mapped !== null && inside && !fuzzyHit && !exactHit) {
+			merged.push({
+				matchIndex: mapped.start,
+				matchLength: mapped.end - mapped.start,
+				newText: exact.newText,
+			});
+			mergedExacts.push({ edit: exact, start: mapped.start, end: mapped.end });
+			continue;
+		}
+		if (exactHit) {
+			const earlier = exact.matchIndex <= exactHit.edit.matchIndex ? exact.editIndex : exactHit.edit.editIndex;
+			const later = earlier === exact.editIndex ? exactHit.edit.editIndex : exact.editIndex;
+			throw editOverlapError(path, earlier, later);
+		}
+		const partner =
+			fuzzyHit ??
+			group.edits.find((fuzzy) => {
+				const range = getReplacementLineRange(fuzzyLines, fuzzy);
+				const start = originalLines[range.startLine].start;
+				const end = originalLines[range.endLine - 1].end;
+				return spansOverlap(exact.matchIndex, exactEnd, start, end);
+			}) ??
+			group.edits[0];
+		if (!partner) throw editOverlapError(path, exact.editIndex, exact.editIndex);
+		const partnerStart = sourceLineStart(originalLines, fuzzyLines, partner);
+		const earlier = exact.matchIndex <= partnerStart ? exact.editIndex : partner.editIndex;
+		const later = earlier === exact.editIndex ? partner.editIndex : exact.editIndex;
+		throw editOverlapError(path, earlier, later);
+	}
+
+	return { standalone, fuzzyReplacements: widenReplacementsToLines(content, fuzzyContent, merged) };
+}
+
+/**
+ * Apply one or more replacements to LF-normalized content.
  *
- * All edits are matched against the same original content. Replacements are
- * then applied in reverse order so offsets remain stable. If any edit needs
- * fuzzy matching, the operation runs in fuzzy-normalized content space and then
- * overlays those line-level changes onto the original content so unchanged line
- * blocks keep their original bytes.
+ * Each edit is matched against the original content. An exact occurrence is counted and
+ * replaced only in that text. Fuzzy matching is used only when that edit has no exact
+ * occurrence, and only that edit is widened onto normalized lines. A disjoint exact span on
+ * those lines is mapped from its source offsets into the normalized line and applied there;
+ * it is not searched for again, so a compatibility twin cannot steal the hit. Spans that
+ * actually intersect, or that cannot be separated from a normalized grapheme, are rejected.
+ * Replacements are applied together or not at all. Bytes outside the written ranges stay as
+ * they were.
  */
 export function applyEditsToNormalizedContent(
 	normalizedContent: string,
@@ -356,46 +612,74 @@ export function applyEditsToNormalizedContent(
 		}
 	}
 
-	const initialMatches = normalizedEdits.map((edit) => fuzzyFindText(normalizedContent, edit.oldText));
-	const usedFuzzyMatch = initialMatches.some((match) => match.usedFuzzyMatch);
-	const replacementBaseContent = usedFuzzyMatch ? normalizeForFuzzyMatch(normalizedContent) : normalizedContent;
-
-	const matchedEdits: MatchedEdit[] = [];
+	// Exact and fuzzy matches live in different strings. Recording both against one
+	// normalized copy would retarget an exact ligature or NBSP hit onto its twin.
+	const exactMatches: MatchedEdit[] = [];
+	const fuzzyMatches: MatchedEdit[] = [];
+	let fuzzyContent = "";
+	let sawFuzzy = false;
 	for (let i = 0; i < normalizedEdits.length; i++) {
 		const edit = normalizedEdits[i];
-		const matchResult = fuzzyFindText(replacementBaseContent, edit.oldText);
-		if (!matchResult.found) {
-			throw getNotFoundError(path, i, normalizedEdits.length);
+		const exactIndex = normalizedContent.indexOf(edit.oldText);
+		if (exactIndex !== -1) {
+			const occurrences = countNonOverlapping(normalizedContent, edit.oldText);
+			if (occurrences > 1) {
+				throw getDuplicateError(path, i, normalizedEdits.length, occurrences);
+			}
+			exactMatches.push({
+				editIndex: i,
+				matchIndex: exactIndex,
+				matchLength: edit.oldText.length,
+				newText: edit.newText,
+			});
+			continue;
 		}
 
-		const occurrences = countOccurrences(replacementBaseContent, edit.oldText);
+		if (!sawFuzzy) {
+			fuzzyContent = normalizeForFuzzyMatch(normalizedContent);
+			sawFuzzy = true;
+		}
+		const fuzzyOldText = normalizeForFuzzyMatch(edit.oldText);
+		const fuzzyIndex = fuzzyOldText.length === 0 ? -1 : fuzzyContent.indexOf(fuzzyOldText);
+		if (fuzzyIndex === -1) {
+			throw getNotFoundError(path, i, normalizedEdits.length);
+		}
+		const occurrences = countNonOverlapping(fuzzyContent, fuzzyOldText);
 		if (occurrences > 1) {
 			throw getDuplicateError(path, i, normalizedEdits.length, occurrences);
 		}
-
-		matchedEdits.push({
+		fuzzyMatches.push({
 			editIndex: i,
-			matchIndex: matchResult.index,
-			matchLength: matchResult.matchLength,
+			matchIndex: fuzzyIndex,
+			matchLength: fuzzyOldText.length,
 			newText: edit.newText,
 		});
 	}
 
-	matchedEdits.sort((a, b) => a.matchIndex - b.matchIndex);
-	for (let i = 1; i < matchedEdits.length; i++) {
-		const previous = matchedEdits[i - 1];
-		const current = matchedEdits[i];
-		if (previous.matchIndex + previous.matchLength > current.matchIndex) {
-			throw new Error(
-				`edits[${previous.editIndex}] and edits[${current.editIndex}] overlap in ${path}. Merge them into one edit or target disjoint regions.`,
-			);
-		}
+	assertDisjointMatches(exactMatches, path);
+	assertDisjointMatches(fuzzyMatches, path);
+
+	let standalone: TextReplacement[] = exactMatches.map(({ matchIndex, matchLength, newText }) => ({
+		matchIndex,
+		matchLength,
+		newText,
+	}));
+	let fuzzyReplacements: TextReplacement[] = [];
+	if (sawFuzzy) {
+		const merged = mergeDisjointExactIntoFuzzy(normalizedContent, fuzzyContent, exactMatches, fuzzyMatches, path);
+		standalone = merged.standalone;
+		fuzzyReplacements = merged.fuzzyReplacements;
 	}
 
 	const baseContent = normalizedContent;
-	const replacements = usedFuzzyMatch
-		? widenReplacementsToLines(normalizedContent, replacementBaseContent, matchedEdits)
-		: matchedEdits;
+	const replacements = [...standalone, ...fuzzyReplacements].sort((a, b) => a.matchIndex - b.matchIndex);
+	for (let i = 1; i < replacements.length; i++) {
+		const previous = replacements[i - 1];
+		const current = replacements[i];
+		if (previous.matchIndex + previous.matchLength > current.matchIndex) {
+			throw new Error(`edits overlap in ${path}. Merge them into one edit or target disjoint regions.`);
+		}
+	}
 	const newContent = applyReplacements(baseContent, replacements);
 
 	if (baseContent === newContent) {
@@ -696,6 +980,20 @@ export interface EditDiffError {
 }
 
 /**
+ * Decode edit-tool file bytes as UTF-8.
+ * Invalid sequences throw instead of becoming U+FFFD. `ignoreBOM` keeps a leading EF BB BF as U+FEFF
+ * so splitBom can write the same marker back; the default TextDecoder strips it.
+ */
+export function decodeStrictUtf8(bytes: Uint8Array, path: string): string {
+	try {
+		return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+	} catch (error) {
+		if (!(error instanceof TypeError)) throw error;
+		throw new Error(`Could not edit file: ${path}. File is not valid UTF-8.`);
+	}
+}
+
+/**
  * Compute the diff for one or more edit operations without applying them.
  * Used for preview rendering in the TUI before the tool executes.
  */
@@ -715,8 +1013,8 @@ export async function computeEditsDiff(
 			return { error: `Could not edit file: ${path}. ${errorMessage}.` };
 		}
 
-		// Read the file
-		const rawContent = await readFile(absolutePath, "utf-8");
+		// Read the file. Invalid UTF-8 must fail the preview the same way the edit fails, before any match.
+		const rawContent = decodeStrictUtf8(await readFile(absolutePath), path);
 
 		// Strip BOM before matching (LLM won't include invisible BOM in oldText)
 		const { text: content } = splitBom(rawContent);
