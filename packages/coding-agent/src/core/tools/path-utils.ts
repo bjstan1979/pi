@@ -42,16 +42,19 @@ export function expandPath(filePath: string): string {
 }
 
 /**
- * Resolve a path relative to the given cwd.
- * Handles ~ expansion and absolute paths.
+ * Resolve a tool path relative to cwd.
+ * Unicode spaces stay literal: folding them to ASCII would read or write a different file.
+ * A leading `~` still expands and a leading `@` is still stripped. Missing-path fallbacks
+ * for screenshots, NFD, and curly quotes belong to the read resolvers, not to write or search.
  */
 export function resolveToCwd(filePath: string, cwd: string): string {
-	return resolvePath(filePath, cwd, { normalizeUnicodeSpaces: true, stripAtPrefix: true });
+	return resolvePath(filePath, cwd, { stripAtPrefix: true });
 }
 
 export function resolveReadPath(filePath: string, cwd: string): string {
 	const resolved = resolveToCwd(filePath, cwd);
 
+	// Literal path wins. Screenshot, NFD, and curly-quote fallbacks run only when it is missing.
 	if (fileExists(resolved)) {
 		return resolved;
 	}
@@ -86,6 +89,7 @@ export function resolveReadPath(filePath: string, cwd: string): string {
 export async function resolveReadPathAsync(filePath: string, cwd: string): Promise<string> {
 	const resolved = resolveToCwd(filePath, cwd);
 
+	// Same literal-first order as resolveReadPath. Do not fold Unicode spaces before this check.
 	if (await pathExists(resolved)) {
 		return resolved;
 	}
