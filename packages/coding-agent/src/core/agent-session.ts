@@ -2571,6 +2571,9 @@ export class AgentSession {
 	 * - Not streaming + triggerTurn: appends to state/session, starts new turn
 	 * - Not streaming + no trigger: appends to state/session, no turn
 	 *
+	 * A triggerTurn start is rejected, before any write, while manual compaction or branch
+	 * summarization is in progress. Streaming steer/followUp and nextTurn are unchanged.
+	 *
 	 * @param message Custom message with customType, content, display, details
 	 * @param options.triggerTurn If true and not streaming, triggers a new LLM turn
 	 * @param options.deliverAs Delivery mode: "steer", "followUp", or "nextTurn"
@@ -2597,6 +2600,13 @@ export class AgentSession {
 				this.agent.steer(appMessage);
 			}
 		} else if (options?.triggerTurn) {
+			// Same admission as prompt(), and before any queue, append, or message event.
+			// Streaming steer/followUp and nextTurn are handled above and keep their semantics.
+			if (this._compactionAbortController !== undefined || this._branchSummaryAbortController !== undefined) {
+				throw new Error(
+					"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
+				);
+			}
 			if (this._isEmittingAgentSettled) {
 				this._deferredSettledActions.push(async () => await this.sendCustomMessage(message, options));
 				return;
@@ -3018,9 +3028,31 @@ export class AgentSession {
 		);
 	}
 
-	private _clearManualCompactionState(): void {
-		this._compactionAbortController = undefined;
+	private _clearManualCompactionState(controller: AbortController): void {
+		// A listener may already have started the next compaction. Clear only this turn.
+		if (this._compactionAbortController === controller) {
+			this._compactionAbortController = undefined;
+		}
 		this._resolveIdleWaitIfIdle();
+	}
+
+	/**
+	 * Explain an empty preparation when keepRecentTokens cannot fit this model.
+	 * Does not change settings. reserveTokens is mentioned only when it is also unfit.
+	 */
+	private _unfitKeepRecentDiagnostic(
+		model: { provider: string; id: string; contextWindow: number },
+		settings: { keepRecentTokens: number; reserveTokens: number },
+	): string | undefined {
+		if (!(model.contextWindow > 0) || settings.keepRecentTokens < model.contextWindow) return undefined;
+		const modelKey = `${model.provider}/${model.id}`;
+		let message =
+			`Compaction keepRecentTokens (${settings.keepRecentTokens}) does not fit ${modelKey} context window (${model.contextWindow}). ` +
+			`Set compaction.keepRecentTokens below the context window, or add compaction.modelOverrides["${modelKey}"].keepRecentTokens.`;
+		if (settings.reserveTokens >= model.contextWindow) {
+			message += ` reserveTokens (${settings.reserveTokens}) is also at least the context window; it only decides when auto-compaction starts and is not clamped.`;
+		}
+		return message;
 	}
 
 	/**
@@ -3040,10 +3072,12 @@ export class AgentSession {
 	 */
 	async compact(customInstructions?: string): Promise<CompactionResult> {
 		await this.abort();
-		this._compactionAbortController = new AbortController();
+		const abortController = new AbortController();
+		this._compactionAbortController = abortController;
 		this._emit({ type: "compaction_start", reason: "manual" });
 		let fromExtension = false;
 		let cancelledByExtension = false;
+		let committed: CompactionResult;
 
 		try {
 			const model = this.model;
@@ -3056,11 +3090,13 @@ export class AgentSession {
 
 			const preparation = prepareCompaction(pathEntries, settings);
 			if (!preparation) {
-				// Check why we can't compact
+				// Check why we can't compact. An unfit keep budget is not a small session.
 				const lastEntry = pathEntries[pathEntries.length - 1];
 				if (lastEntry?.type === "compaction") {
 					throw new Error("Already compacted");
 				}
+				const budgetDiagnostic = this._unfitKeepRecentDiagnostic(model, settings);
+				if (budgetDiagnostic) throw new Error(budgetDiagnostic);
 				throw new Error("Nothing to compact (session too small)");
 			}
 
@@ -3074,7 +3110,7 @@ export class AgentSession {
 					customInstructions,
 					reason: "manual",
 					willRetry: false,
-					signal: this._compactionAbortController.signal,
+					signal: abortController.signal,
 				})) as SessionBeforeCompactResult | undefined;
 
 				if (result?.cancel) {
@@ -3107,7 +3143,7 @@ export class AgentSession {
 					preparation,
 					model,
 					customInstructions,
-					this._compactionAbortController.signal,
+					abortController.signal,
 					"manual",
 				);
 				summary = result.summary;
@@ -3117,7 +3153,7 @@ export class AgentSession {
 				details = result.details;
 			}
 
-			if (this._compactionAbortController.signal.aborted) {
+			if (abortController.signal.aborted) {
 				throw new Error("Compaction cancelled");
 			}
 
@@ -3141,7 +3177,7 @@ export class AgentSession {
 				});
 			}
 
-			const compactionResult: CompactionResult = {
+			committed = {
 				summary,
 				firstKeptEntryId,
 				tokensBefore,
@@ -3149,21 +3185,11 @@ export class AgentSession {
 				usage,
 				details,
 			};
-			// compaction_end listeners may submit queued prompts, so expose idle state before notifying them.
-			this._clearManualCompactionState();
-			this._emit({
-				type: "compaction_end",
-				reason: "manual",
-				result: compactionResult,
-				aborted: false,
-				willRetry: false,
-			});
-			return compactionResult;
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
-			const aborted = this._compactionAbortController.signal.aborted || cancelledByExtension;
+			const aborted = abortController.signal.aborted || cancelledByExtension;
 			const errorMessage = aborted ? undefined : `Compaction failed: ${message}`;
-			this._clearManualCompactionState();
+			this._clearManualCompactionState(abortController);
 			this._emit({
 				type: "compaction_end",
 				reason: "manual",
@@ -3181,8 +3207,20 @@ export class AgentSession {
 			});
 			throw error;
 		} finally {
-			this._clearManualCompactionState();
+			this._clearManualCompactionState(abortController);
 		}
+
+		// Success notifications are outside the transaction catch. Idle is already exposed,
+		// so a listener can start the next prompt. Its error must not become a false failure
+		// or clear work it started after this controller was released.
+		this._emit({
+			type: "compaction_end",
+			reason: "manual",
+			result: committed,
+			aborted: false,
+			willRetry: false,
+		});
+		return committed;
 	}
 
 	/**
@@ -3402,6 +3440,17 @@ export class AgentSession {
 			const preparation = prepareCompaction(pathEntries, settings);
 			if (!preparation) {
 				onNoPreparation?.();
+				const budgetDiagnostic = this._unfitKeepRecentDiagnostic(model, settings);
+				if (budgetDiagnostic) {
+					this._emit({
+						type: "compaction_end",
+						reason,
+						result: undefined,
+						aborted: false,
+						willRetry: false,
+						errorMessage: budgetDiagnostic,
+					});
+				}
 				return false;
 			}
 

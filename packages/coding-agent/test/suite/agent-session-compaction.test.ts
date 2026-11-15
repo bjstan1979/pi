@@ -1011,4 +1011,468 @@ describe("AgentSession compaction characterization", () => {
 		expect(belowThresholdSpy).not.toHaveBeenCalled();
 		expect(disabledSpy).not.toHaveBeenCalled();
 	});
+
+	it("keeps an in-budget user prompt verbatim on the overflow retry request", async () => {
+		const shortUser = "KEEP-SHORT-USER";
+		let retryRequest = "";
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 100_000, maxTokens: 100 }],
+			settings: { compaction: { keepRecentTokens: 400, reserveTokens: 16_384 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", (event) => ({
+						compaction: {
+							summary: "summary-without-short-user",
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+							details: {},
+						},
+					}));
+				},
+			],
+		});
+		harnesses.push(harness);
+		const model = harness.getModel();
+		harness.sessionManager.appendMessage({ role: "user", content: "old request", timestamp: Date.now() });
+		harness.sessionManager.appendMessage({
+			...fauxAssistantMessage("", { stopReason: "toolUse" }),
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			content: [{ type: "toolCall", id: "call-old", name: "read", arguments: {} }],
+		});
+		harness.sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "call-old",
+			toolName: "read",
+			content: [{ type: "text", text: `OLD-TOOL${"x".repeat(2000)}` }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		harness.session.refreshContext();
+		harness.setResponses([
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
+			(context) => {
+				retryRequest = JSON.stringify(context.messages);
+				return fauxAssistantMessage("retried");
+			},
+		]);
+
+		await harness.session.prompt(shortUser);
+
+		expect(retryRequest).toContain(shortUser);
+		expect(retryRequest).toContain("summary-without-short-user");
+		expect(retryRequest).not.toContain("OLD-TOOL");
+		expect(harness.session.getLastAssistantText()).toBe("retried");
+	});
+
+	it("propagates a compaction_end listener error without a false failure or a second write", async () => {
+		const failed: string[] = [];
+		const harness = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", (event) => ({
+						compaction: {
+							summary: "committed summary",
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+							details: {},
+						},
+					}));
+					pi.on("session_compact_failed", () => {
+						failed.push("failed");
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		seedCompactableSession(harness);
+		const listenerError = new Error("compaction_end listener boom");
+		let startedByListener: Promise<void> | undefined;
+		harness.setResponses([fauxAssistantMessage("started by listener")]);
+		harness.session.subscribe((event) => {
+			if (event.type === "compaction_end" && event.result) {
+				startedByListener = harness.session.prompt("from listener");
+				throw listenerError;
+			}
+		});
+
+		await expect(harness.session.compact()).rejects.toBe(listenerError);
+		await startedByListener;
+
+		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(1);
+		expect(failed).toEqual([]);
+		expect(harness.eventsOfType("compaction_end").filter((event) => event.errorMessage)).toEqual([]);
+		expect(getUserTexts(harness)).toContain("from listener");
+		expect(harness.session.getLastAssistantText()).toBe("started by listener");
+		expect(harness.session.isCompacting).toBe(false);
+		expect(harness.session.isIdle).toBe(true);
+	});
+
+	it("isolates a session_compact extension error from the committed compaction", async () => {
+		const failed: string[] = [];
+		const extensionErrors: string[] = [];
+		const harness = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", (event) => ({
+						compaction: {
+							summary: "committed despite hook",
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+							details: {},
+						},
+					}));
+					pi.on("session_compact", () => {
+						throw new Error("session_compact boom");
+					});
+					pi.on("session_compact_failed", () => {
+						failed.push("failed");
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		seedCompactableSession(harness);
+		await harness.session.bindExtensions({ onError: (error) => extensionErrors.push(error.error) });
+
+		await expect(harness.session.compact()).resolves.toMatchObject({ summary: "committed despite hook" });
+
+		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(1);
+		expect(extensionErrors).toEqual(["session_compact boom"]);
+		expect(failed).toEqual([]);
+		expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({
+			reason: "manual",
+			aborted: false,
+			result: expect.objectContaining({ summary: "committed despite hook" }),
+		});
+		expect(harness.eventsOfType("compaction_end").at(-1)?.errorMessage).toBeUndefined();
+		expect(harness.session.isIdle).toBe(true);
+	});
+
+	it.each(["success", "fail", "cancel"] as const)(
+		"rejects a new custom turn during compaction and accepts one resend after %s",
+		async (outcome) => {
+			let started!: () => void;
+			const startedPromise = new Promise<void>((resolve) => {
+				started = resolve;
+			});
+			let finish!: (value: "success" | "fail" | "cancel") => void;
+			const finished = new Promise<"success" | "fail" | "cancel">((resolve) => {
+				finish = resolve;
+			});
+			const extensionErrors: string[] = [];
+			let sendFromExtension: ((content: string) => void) | undefined;
+			const harness = await createHarness({
+				settings: { compaction: { keepRecentTokens: 1 } },
+				extensionFactories: [
+					(pi) => {
+						sendFromExtension = (content) => {
+							pi.sendMessage({ customType: "bridge", content, display: false }, { triggerTurn: true });
+						};
+						pi.on("session_before_compact", async (event) => {
+							if (outcome === "success") sendFromExtension?.("BRIDGE-REJECTED");
+							started();
+							const decision = await finished;
+							if (decision === "cancel") return { cancel: true };
+							if (decision === "fail") return undefined;
+							return {
+								compaction: {
+									summary: "barrier summary",
+									firstKeptEntryId: event.preparation.firstKeptEntryId,
+									tokensBefore: event.preparation.tokensBefore,
+									details: {},
+								},
+							};
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			seedCompactableSession(harness);
+			const originalStream = harness.session.agent.streamFunction;
+			harness.session.agent.streamFunction = () => {
+				throw new Error("summary generator blew up");
+			};
+			await harness.session.bindExtensions({ onError: (error) => extensionErrors.push(error.error) });
+			const entriesBefore = harness.sessionManager.getEntries().length;
+			const compactPromise = harness.session.compact();
+			await startedPromise;
+
+			await expect(
+				harness.session.sendCustomMessage(
+					{ customType: "note", content: "REJECTED-CUSTOM", display: false },
+					{ triggerTurn: true },
+				),
+			).rejects.toThrow("Cannot submit a prompt while compaction is in progress");
+			expect(harness.sessionManager.getEntries()).toHaveLength(entriesBefore);
+			expect(JSON.stringify(harness.sessionManager.getEntries())).not.toContain("REJECTED-CUSTOM");
+			if (outcome === "success") {
+				await vi.waitFor(() =>
+					expect(extensionErrors).toEqual([expect.stringContaining("compaction is in progress")]),
+				);
+				expect(JSON.stringify(harness.sessionManager.getEntries())).not.toContain("BRIDGE-REJECTED");
+			}
+
+			finish(outcome);
+			if (outcome === "success") {
+				await expect(compactPromise).resolves.toMatchObject({ summary: "barrier summary" });
+			} else if (outcome === "cancel") {
+				await expect(compactPromise).rejects.toThrow("Compaction cancelled");
+			} else {
+				await expect(compactPromise).rejects.toThrow("summary generator blew up");
+			}
+
+			harness.session.agent.streamFunction = originalStream;
+			harness.setResponses([fauxAssistantMessage("accepted turn")]);
+			await harness.session.sendCustomMessage(
+				{ customType: "note", content: "ACCEPTED-CUSTOM", display: false },
+				{ triggerTurn: true },
+			);
+
+			const persisted = JSON.stringify(harness.sessionManager.getEntries());
+			expect(persisted).not.toContain("REJECTED-CUSTOM");
+			expect(persisted).not.toContain("BRIDGE-REJECTED");
+			expect(persisted.split("ACCEPTED-CUSTOM").length - 1).toBe(1);
+			expect(harness.session.getLastAssistantText()).toBe("accepted turn");
+			expect(harness.session.isIdle).toBe(true);
+		},
+	);
+
+	it("keeps nextTurn and streaming custom delivery while rejecting only a new run", async () => {
+		let started!: () => void;
+		const startedPromise = new Promise<void>((resolve) => {
+			started = resolve;
+		});
+		let release!: () => void;
+		const released = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const harness = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", async (event) => {
+						started();
+						await released;
+						return {
+							compaction: {
+								summary: "held summary",
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: event.preparation.tokensBefore,
+								details: {},
+							},
+						};
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		seedCompactableSession(harness);
+		const compactPromise = harness.session.compact();
+		await startedPromise;
+		const entriesBefore = harness.sessionManager.getEntries().length;
+
+		await harness.session.sendCustomMessage(
+			{ customType: "next", content: "NEXT-TURN-CUSTOM", display: false },
+			{ deliverAs: "nextTurn", triggerTurn: true },
+		);
+		expect(harness.sessionManager.getEntries()).toHaveLength(entriesBefore);
+
+		release();
+		await compactPromise;
+		let sawNextTurn = false;
+		harness.setResponses([
+			(context) => {
+				sawNextTurn = JSON.stringify(context.messages).includes("NEXT-TURN-CUSTOM");
+				return fauxAssistantMessage("after next turn");
+			},
+		]);
+		await harness.session.prompt("consume next turn");
+		expect(sawNextTurn).toBe(true);
+		expect(JSON.stringify(harness.sessionManager.getEntries()).split("NEXT-TURN-CUSTOM").length - 1).toBe(1);
+	});
+
+	it("still steers and follows up custom messages while streaming", async () => {
+		let releaseTool!: () => void;
+		const toolRelease = new Promise<void>((resolve) => {
+			releaseTool = resolve;
+		});
+		const waitTool: AgentTool = {
+			name: "wait",
+			label: "Wait",
+			description: "Wait for release",
+			parameters: Type.Object({}),
+			execute: async () => {
+				await toolRelease;
+				return { content: [{ type: "text", text: "released" }], details: {} };
+			},
+		};
+		const harness = await createHarness({ tools: [waitTool] });
+		harnesses.push(harness);
+		let sawSteer = false;
+		let sawFollowUp = false;
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+			(context) => {
+				sawSteer = JSON.stringify(context.messages).includes("STEER-CUSTOM");
+				return fauxAssistantMessage("after steer");
+			},
+			(context) => {
+				sawFollowUp = JSON.stringify(context.messages).includes("FOLLOW-CUSTOM");
+				return fauxAssistantMessage("after follow");
+			},
+		]);
+		const streaming = harness.session.prompt("run the wait tool");
+		await vi.waitFor(() => expect(harness.session.isStreaming).toBe(true));
+		await expect(
+			harness.session.sendCustomMessage(
+				{ customType: "steer", content: "STEER-CUSTOM", display: false },
+				{ triggerTurn: true },
+			),
+		).resolves.toBeUndefined();
+		await expect(
+			harness.session.sendCustomMessage(
+				{ customType: "follow", content: "FOLLOW-CUSTOM", display: false },
+				{ deliverAs: "followUp", triggerTurn: true },
+			),
+		).resolves.toBeUndefined();
+		releaseTool();
+		await streaming;
+		expect(sawSteer).toBe(true);
+		expect(sawFollowUp).toBe(true);
+	});
+
+	it("rejects a new custom turn during branch summarization without writing it", async () => {
+		let started!: () => void;
+		const startedPromise = new Promise<void>((resolve) => {
+			started = resolve;
+		});
+		let release!: () => void;
+		const released = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_tree", async () => {
+						started();
+						await released;
+						return { summary: { summary: "abandoned branch" } };
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.sessionManager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
+		const targetId = harness.sessionManager.appendMessage(
+			createAssistant(harness, { stopReason: "stop", totalTokens: 10, timestamp: Date.now() }),
+		);
+		harness.sessionManager.appendMessage({ role: "user", content: "second", timestamp: Date.now() });
+		harness.session.refreshContext();
+		const navigation = harness.session.navigateTree(targetId, { summarize: true });
+		await startedPromise;
+		const entriesBefore = harness.sessionManager.getEntries().length;
+
+		await expect(
+			harness.session.sendCustomMessage(
+				{ customType: "note", content: "REJECTED-DURING-TREE", display: false },
+				{ triggerTurn: true },
+			),
+		).rejects.toThrow("Cannot submit a prompt while compaction is in progress");
+		expect(harness.sessionManager.getEntries()).toHaveLength(entriesBefore);
+
+		release();
+		await navigation;
+		harness.setResponses([fauxAssistantMessage("after tree")]);
+		await harness.session.sendCustomMessage(
+			{ customType: "note", content: "ACCEPTED-AFTER-TREE", display: false },
+			{ triggerTurn: true },
+		);
+		const persisted = JSON.stringify(harness.sessionManager.getEntries());
+		expect(persisted).not.toContain("REJECTED-DURING-TREE");
+		expect(persisted.split("ACCEPTED-AFTER-TREE").length - 1).toBe(1);
+	});
+
+	it("diagnoses an unfit keepRecentTokens budget without clamping or changing too-small wording", async () => {
+		let hooks = 0;
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 1500, maxTokens: 100 }],
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", (event) => {
+						hooks++;
+						return {
+							compaction: {
+								summary: "restored summary",
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: event.preparation.tokensBefore,
+								details: {},
+							},
+						};
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.sessionManager.appendMessage({ role: "user", content: "tiny", timestamp: Date.now() });
+		harness.session.refreshContext();
+
+		await expect(harness.session.compact()).rejects.toThrow(/compaction\.keepRecentTokens/);
+		await expect(harness.session.compact()).rejects.toThrow(/modelOverrides/);
+		expect(
+			harness
+				.eventsOfType("compaction_end")
+				.filter((event) => event.reason === "manual")
+				.at(-1)?.errorMessage,
+		).toMatch(/reserveTokens/);
+		expect(hooks).toBe(0);
+		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(0);
+
+		const internals = harness.session as unknown as SessionWithCompactionInternals;
+		await internals._checkCompaction(
+			createAssistant(harness, { stopReason: "stop", totalTokens: 1400, timestamp: Date.now() }),
+		);
+		expect(harness.eventsOfType("compaction_start").filter((event) => event.reason === "threshold")).toHaveLength(0);
+		expect(
+			harness
+				.eventsOfType("compaction_end")
+				.filter((event) => event.reason === "threshold")
+				.at(-1)?.errorMessage,
+		).toMatch(/compaction\.keepRecentTokens/);
+		expect(hooks).toBe(0);
+
+		const modelKey = `${harness.getModel().provider}/${harness.getModel().id}`;
+		harness.settingsManager.applyOverrides({
+			compaction: { modelOverrides: { [modelKey]: { keepRecentTokens: 100, reserveTokens: 512 } } },
+		});
+		harness.sessionManager.appendMessage({ role: "user", content: "x".repeat(800), timestamp: Date.now() });
+		harness.session.refreshContext();
+		await expect(harness.session.compact()).resolves.toMatchObject({ summary: "restored summary" });
+		expect(hooks).toBe(1);
+
+		const already = await createHarness({ models: [{ id: "faux-1", contextWindow: 1500, maxTokens: 100 }] });
+		harnesses.push(already);
+		already.sessionManager.appendMessage({ role: "user", content: "done", timestamp: Date.now() });
+		already.sessionManager.appendCompaction("done", already.sessionManager.getLeafId()!, 10);
+		await expect(already.session.compact()).rejects.toThrow("Already compacted");
+
+		const tooSmall = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 200_000, maxTokens: 100 }],
+			settings: { compaction: { keepRecentTokens: 20_000, reserveTokens: 512 } },
+		});
+		harnesses.push(tooSmall);
+		tooSmall.sessionManager.appendMessage({ role: "user", content: "tiny", timestamp: Date.now() });
+		await expect(tooSmall.session.compact()).rejects.toThrow("Nothing to compact (session too small)");
+
+		const reserveOnly = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 1500, maxTokens: 100 }],
+			settings: { compaction: { keepRecentTokens: 100, reserveTokens: 16_384 } },
+		});
+		harnesses.push(reserveOnly);
+		reserveOnly.sessionManager.appendMessage({ role: "user", content: "tiny", timestamp: Date.now() });
+		await expect(reserveOnly.session.compact()).rejects.toThrow("Nothing to compact (session too small)");
+	});
 });

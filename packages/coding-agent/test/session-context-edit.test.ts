@@ -362,3 +362,100 @@ describe("session context edits", () => {
 		expect(JSON.stringify(preparation?.turnPrefixMessages)).not.toContain("OMIT-ME");
 	});
 });
+
+function exactTokens(count: number, marker = ""): string {
+	const chars = count * 4;
+	if (marker.length > chars) throw new Error(`marker longer than ${count} tokens`);
+	return marker + "x".repeat(chars - marker.length);
+}
+
+function seedOldToolResultAndRecovery(userTokens: number): {
+	session: SessionManager;
+	userId: string;
+	attemptId: string;
+	resultId: string;
+} {
+	const session = SessionManager.inMemory();
+	session.appendMessage({ role: "user", content: "old request", timestamp: Date.now() });
+	session.appendMessage({
+		role: "assistant",
+		content: [{ type: "toolCall", id: "call-old", name: "read", arguments: {} }],
+		api: "faux",
+		provider: "faux",
+		model: "faux",
+		usage: {
+			input: 1,
+			output: 1,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 2,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "toolUse",
+		timestamp: Date.now(),
+	});
+	const resultId = session.appendMessage({
+		role: "toolResult",
+		toolCallId: "call-old",
+		toolName: "read",
+		content: [{ type: "text", text: exactTokens(500, "OLD-TOOL") }],
+		isError: false,
+		timestamp: Date.now(),
+	});
+	const userId = session.appendMessage({
+		role: "user",
+		content: exactTokens(userTokens, "KEEP"),
+		timestamp: Date.now(),
+	});
+	const attemptId = session.appendMessage(assistant("failed attempt"));
+	const attemptResultId = session.appendMessage({
+		role: "toolResult",
+		toolCallId: "call-attempt",
+		toolName: "read",
+		content: [{ type: "text", text: "attempt result" }],
+		isError: true,
+		timestamp: Date.now(),
+	});
+	session.appendContextEdit(attemptId, null);
+	session.appendContextEdit(attemptResultId, null);
+	session.appendCustomEntry("bookkeeping", { source: "test" });
+	return { session, userId, attemptId, resultId };
+}
+
+describe("recovery cut keeps in-budget input", () => {
+	const keepRecentTokens = 400;
+
+	function prepare(userTokens: number) {
+		const seeded = seedOldToolResultAndRecovery(userTokens);
+		const preparation = prepareCompaction(seeded.session.getBranch(), {
+			...DEFAULT_COMPACTION_SETTINGS,
+			keepRecentTokens,
+		});
+		return { ...seeded, preparation };
+	}
+
+	it.each([
+		{ tokens: 3, advance: false },
+		{ tokens: 399, advance: false },
+		{ tokens: 400, advance: true },
+		{ tokens: 401, advance: true },
+	])("uses the candidate kept span, not the older tool result, at $tokens tokens", ({ tokens, advance }) => {
+		const { preparation, userId, attemptId, resultId } = prepare(tokens);
+		expect(preparation).toBeDefined();
+		const summarized = JSON.stringify([preparation?.messagesToSummarize, preparation?.turnPrefixMessages]);
+		if (advance) {
+			expect(preparation?.firstKeptEntryId).toBe(attemptId);
+			expect(preparation?.isSplitTurn).toBe(true);
+			expect(JSON.stringify(preparation?.turnPrefixMessages)).toContain("KEEP");
+			expect(JSON.stringify(preparation?.messagesToSummarize)).not.toContain("KEEP");
+		} else {
+			expect(preparation?.firstKeptEntryId).toBe(userId);
+			expect(preparation?.turnPrefixMessages).toEqual([]);
+			expect(summarized).not.toContain("KEEP");
+		}
+		expect(preparation?.firstKeptEntryId).not.toBe(resultId);
+		expect(JSON.stringify(preparation?.messagesToSummarize)).toContain("OLD-TOOL");
+		expect(JSON.stringify(preparation?.turnPrefixMessages)).not.toContain("OLD-TOOL");
+		expect(summarized).not.toContain("attempt result");
+	});
+});
