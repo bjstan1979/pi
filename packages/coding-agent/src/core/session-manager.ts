@@ -406,8 +406,14 @@ function buildSessionPath(
 	}
 
 	const path: SessionEntry[] = [];
+	const seen = new Set<string>();
 	let current: SessionEntry | undefined = leaf;
 	while (current) {
+		// A repeated parent ID is a cycle. Throw instead of walking it forever.
+		if (seen.has(current.id)) {
+			throw new Error(`Session parent cycle detected at entry ${current.id}`);
+		}
+		seen.add(current.id);
 		path.push(current);
 		current = current.parentId ? index.get(current.parentId) : undefined;
 	}
@@ -1305,6 +1311,18 @@ export class SessionManager {
 		fromHook?: boolean,
 		usage?: Usage,
 	): string {
+		// Null keeps the retain-none boundary (this entry's own ID). Any other ID must already
+		// be on the active branch: an unknown or foreign boundary never matches during projection,
+		// so the model would see only the summary while the raw tail remains in the session.
+		// Context-invisible and omitted entries are valid boundaries; visibility is not a filter.
+		if (firstKeptEntryId !== null) {
+			if (!this.byId.has(firstKeptEntryId)) {
+				throw new Error(`Compaction boundary "${firstKeptEntryId}" not found`);
+			}
+			if (!this.getBranch().some((entry) => entry.id === firstKeptEntryId)) {
+				throw new Error(`Compaction boundary "${firstKeptEntryId}" is not on the active branch`);
+			}
+		}
 		const timestamp = new Date().toISOString();
 		const systemMessage = getCurrentSystemMessage(this.buildSessionProjection().messages);
 		const id = generateId(this.byId);
@@ -1507,9 +1525,15 @@ export class SessionManager {
 	 */
 	getBranch(fromId?: string): SessionEntry[] {
 		const path: SessionEntry[] = [];
+		const seen = new Set<string>();
 		const startId = fromId ?? this.leafId;
 		let current = startId ? this.byId.get(startId) : undefined;
 		while (current) {
+			// A repeated parent ID is a cycle. Throw instead of walking it forever.
+			if (seen.has(current.id)) {
+				throw new Error(`Session parent cycle detected at entry ${current.id}`);
+			}
+			seen.add(current.id);
 			path.push(current);
 			current = current.parentId ? this.byId.get(current.parentId) : undefined;
 		}
