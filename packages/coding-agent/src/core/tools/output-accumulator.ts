@@ -53,6 +53,8 @@ export class OutputAccumulator {
 	private completedLines = 0;
 	private totalLines = 0;
 	private currentLineBytes = 0;
+	/** Bytes of the latest line that already ended, excluding its newline. Not cleared when the next chunk is only a newline. */
+	private lastCompletedLineBytes = 0;
 	private hasOpenLine = false;
 	private finished = false;
 
@@ -182,8 +184,13 @@ export class OutputAccumulator {
 		}
 	}
 
+	/**
+	 * Byte size of the logical last line, excluding its terminating newline.
+	 * A line that ends on a chunk boundary is a completed line, not an empty open line.
+	 * Bash uses this when tail truncation shows only part of that line.
+	 */
 	getLastLineBytes(): number {
-		return this.currentLineBytes;
+		return this.hasOpenLine ? this.currentLineBytes : this.lastCompletedLineBytes;
 	}
 
 	private appendDecodedText(text: string): void {
@@ -215,9 +222,11 @@ export class OutputAccumulator {
 		}
 
 		let newlines = 0;
+		let firstNewline = -1;
 		let lastNewline = -1;
 		for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) {
 			newlines++;
+			if (firstNewline === -1) firstNewline = i;
 			lastNewline = i;
 		}
 		if (newlines === 0) {
@@ -225,6 +234,15 @@ export class OutputAccumulator {
 			this.hasOpenLine = true;
 		} else {
 			this.completedLines += newlines;
+			// Bytes before this chunk's first newline belong to the line that was already open.
+			const beforeFirst = text.slice(0, firstNewline);
+			const firstCompletedBytes = this.currentLineBytes + byteLength(beforeFirst);
+			if (newlines === 1) {
+				this.lastCompletedLineBytes = firstCompletedBytes;
+			} else {
+				const previousNewline = text.lastIndexOf("\n", lastNewline - 1);
+				this.lastCompletedLineBytes = byteLength(text.slice(previousNewline + 1, lastNewline));
+			}
 			const tail = text.slice(lastNewline + 1);
 			this.currentLineBytes = byteLength(tail);
 			this.hasOpenLine = tail.length > 0;
