@@ -6,6 +6,7 @@ import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import {
 	applyEditsToNormalizedContent,
 	applyReplacementsToOriginal,
+	decodeStrictUtf8,
 	type Edit,
 	generateEditDiff,
 	normalizeToLF,
@@ -177,9 +178,10 @@ export function createEditToolDefinition(
 				}
 				throwIfAborted();
 
-				// Read the file.
+				// Read the file. toString("utf-8") would replace invalid bytes with U+FFFD and then write that
+				// corruption back into regions the edit did not touch.
 				const buffer = await ops.readFile(absolutePath);
-				const rawContent = buffer.toString("utf-8");
+				const rawContent = decodeStrictUtf8(buffer, path);
 				throwIfAborted();
 
 				// Strip BOM before matching. The model will not include an invisible BOM in oldText.
