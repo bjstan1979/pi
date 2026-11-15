@@ -123,8 +123,8 @@ export function createLsToolDefinition(
 								const entryStat = await ops.stat(fullPath);
 								if (entryStat.isDirectory()) suffix = "/";
 							} catch {
-								// Skip entries we cannot stat.
-								continue;
+								// readdir already named this entry. stat can fail for a dangling symlink or EACCES;
+								// dropping it makes the directory look empty. List the name with no directory suffix.
 							}
 							results.push(entry + suffix);
 						}
