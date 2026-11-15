@@ -801,22 +801,21 @@ function findProjectedCutPoint(
 	}
 
 	let accumulatedTokens = 0;
-	let exceededBudget = false;
 	let cutIndex = cutPoints[0];
 	for (let i = endIndex - 1; i >= startIndex; i--) {
 		const messageTokens = entries[i].messages.reduce((sum, message) => sum + estimateTokens(message), 0);
 		if (messageTokens === 0) continue;
 		accumulatedTokens += messageTokens;
 		if (accumulatedTokens >= keepRecentTokens) {
-			exceededBudget = true;
 			cutIndex = cutPoints.find((candidate) => candidate >= i) ?? cutPoints[cutPoints.length - 1];
 			break;
 		}
 	}
 
 	// A recovery attempt and its omission edits are context-invisible after the last
-	// visible input. Advance only for a closed suffix containing an omitted assistant
-	// attempt; arbitrary metadata must not move the cut past unsent input.
+	// visible input. Advance only when the candidate kept span itself meets
+	// keepRecentTokens. An older oversized tool result can place the cut on a later
+	// in-budget user message; using the global scan would summarize that retry input.
 	const suffix = entries.slice(cutIndex + 1, endIndex);
 	const isIntrinsicallyVisible = (entry: ProjectedSessionEntry): boolean =>
 		entry.sourceEntry.type !== "context_edit" && sessionEntryToContextMessages(entry.sourceEntry).length > 0;
@@ -829,8 +828,12 @@ function findProjectedCutPoint(
 			entry.sourceEntry.replacement !== null &&
 			!omittedSuffixIds.has(entry.sourceEntry.targetId),
 	);
+	let keptVisibleTokens = 0;
+	for (let i = cutIndex; i < endIndex; i++) {
+		keptVisibleTokens += entries[i].messages.reduce((sum, message) => sum + estimateTokens(message), 0);
+	}
 	const isRecoveryOmissionSuffix =
-		exceededBudget &&
+		keptVisibleTokens >= keepRecentTokens &&
 		!hasExternalReplacement &&
 		suffix.some(
 			(entry) =>
