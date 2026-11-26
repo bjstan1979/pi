@@ -3430,6 +3430,7 @@ export class AgentSession {
 		let started = false;
 		let fromExtension = false;
 		let cancelledByExtension = false;
+		let committedAutoCompaction: { result: CompactionResult; willRetry: boolean } | undefined;
 
 		try {
 			if (!model) {
@@ -3543,13 +3544,10 @@ export class AgentSession {
 				usage,
 				details,
 			};
-			this._emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
-
-			if (willRetry) return true;
-
-			// Auto-compaction can complete while follow-up/steering/custom messages are waiting.
-			// Continue once so queued messages are delivered.
-			return this.agent.hasQueuedMessages();
+			// The commit is done. Drop any recovery omission before notifying subscribers,
+			// so a listener error cannot make the overflow caller restore it.
+			this._pendingRecoveryOmissions = [];
+			committedAutoCompaction = { result, willRetry };
 		} catch (error) {
 			const message = error instanceof Error ? error.message : "compaction failed";
 			const aborted = abortController?.signal.aborted === true || cancelledByExtension;
@@ -3582,6 +3580,20 @@ export class AgentSession {
 			}
 			this._resolveIdleWaitIfIdle();
 		}
+
+		// Success notification stays outside the failure catch, matching manual compaction.
+		// A subscriber error must remain that error, not a false compaction failure.
+		if (!committedAutoCompaction) return false;
+		this._emit({
+			type: "compaction_end",
+			reason,
+			result: committedAutoCompaction.result,
+			aborted: false,
+			willRetry: committedAutoCompaction.willRetry,
+		});
+		if (committedAutoCompaction.willRetry) return true;
+		// Auto-compaction can complete while follow-up messages are waiting.
+		return this.agent.hasQueuedMessages();
 	}
 
 	/**
