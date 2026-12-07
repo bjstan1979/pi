@@ -230,13 +230,9 @@ export function truncateTail(content: string, options: TruncationOptions = {}): 
 			// is not just those blank lines.
 			const keptSuffix = content.slice(outputStart, contentEnd);
 			const remainingBytes = maxBytes - outputBytesCount - (outputLines > 0 ? 1 : 0);
-			if (
-				outputLines === 0 ||
-				(!isBlankLine(line) && keptSuffix.trim().length === 0 && remainingBytes > 0)
-			) {
+			if (outputLines === 0 || (!isBlankLine(line) && keptSuffix.trim().length === 0 && remainingBytes > 0)) {
 				partialLine = truncateStringToBytesFromEnd(line, remainingBytes);
-				outputBytesCount +=
-					lineBytes - Buffer.byteLength(line, "utf-8") + Buffer.byteLength(partialLine, "utf-8");
+				outputBytesCount += lineBytes - Buffer.byteLength(line, "utf-8") + Buffer.byteLength(partialLine, "utf-8");
 				outputLines++;
 				lastLinePartial = true;
 			}
