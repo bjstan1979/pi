@@ -2,6 +2,26 @@ import { constants as bufferConstants } from "node:buffer";
 import { describe, expect, it } from "vitest";
 import { execCommand } from "../src/core/exec.ts";
 
+// Downstream contract change (RT-012, commit de0c73d).
+//
+// Upstream bounds the combined stdout+stderr payload to exactly `maxBuffer` and
+// emits nothing else on truncation. This tree deliberately keeps the byte payload
+// within that budget but then appends one human-readable diagnostic line to
+// `stderr` so a caller that never inspects `truncated` still learns the output is
+// incomplete:
+//
+//   "\n[pi.exec] Command output exceeded <n> bytes; command terminated and
+//    output is incomplete."
+//
+// That line is therefore outside the budget, which makes the raw combined byte
+// length exceed `maxBuffer` on a truncated result. The allowance below is the
+// same one this tree's own exec-output-limit.test.ts asserts (LIMIT + 512); it
+// only ever applies when `truncated` is true, and every non-truncated case still
+// asserts the exact byte count.
+const TRUNCATION_NOTICE_SLACK_BYTES = 512;
+const TRUNCATION_NOTICE =
+	/\n\[pi\.exec\] Command output exceeded \d+ bytes; command terminated and output is incomplete\./;
+
 describe("execCommand", () => {
 	// Regression test for https://github.com/earendil-works/pi/issues/11085
 	it("reports spawn errors in stderr", async () => {
@@ -48,7 +68,9 @@ describe("execCommand", () => {
 			maxBuffer: 0,
 		});
 
-		expect(result).toMatchObject({ stdout: "", stderr: "", truncated: true, killed: true });
+		// maxBuffer is 0, so the only content is the truncation notice on stderr.
+		expect(result).toMatchObject({ stdout: "", truncated: true, killed: true });
+		expect(result.stderr).toMatch(TRUNCATION_NOTICE);
 		expect(result.code).not.toBe(0);
 	});
 
@@ -59,7 +81,14 @@ describe("execCommand", () => {
 
 		expect(result).toMatchObject({ truncated: true, killed: true });
 		expect(result.code).not.toBe(0);
-		expect(Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr)).toBe(1000);
+		// Truncated payload stays capped; the diagnostic notice rides on top of it.
+		expect(result.stderr).toMatch(TRUNCATION_NOTICE);
+		const payloadBytes =
+			Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr.replace(TRUNCATION_NOTICE, ""));
+		expect(payloadBytes).toBe(1000);
+		expect(Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr)).toBeLessThanOrEqual(
+			1000 + TRUNCATION_NOTICE_SLACK_BYTES,
+		);
 	});
 
 	// #11360: a byte cap must not turn a partial UTF-8 character into replacement output.
@@ -74,9 +103,21 @@ describe("execCommand", () => {
 			const script = `process.${stream}.write(${JSON.stringify(output)})`;
 			const result = await execCommand(process.execPath, ["-e", script], process.cwd(), { maxBuffer });
 
-			expect(result).toMatchObject({ [stream]: expected, truncated: true, killed: true });
+			// The captured prefix on the written stream is exact UTF-8. When the
+			// truncation happened on stderr the notice is appended to that same
+			// capture, so strip it before comparing the payload.
+			const captured = result[stream].replace(TRUNCATION_NOTICE, "");
+			expect(captured).toBe(expected);
+			expect(result.truncated).toBe(true);
+			expect(result.killed).toBe(true);
+			expect(result.stderr).toMatch(TRUNCATION_NOTICE);
 			expect(result.code).not.toBe(0);
-			expect(Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr)).toBeLessThanOrEqual(maxBuffer);
+			const stderrPayload = result.stderr.replace(TRUNCATION_NOTICE, "");
+			const payloadBytes = Buffer.byteLength(result.stdout) + Buffer.byteLength(stderrPayload);
+			expect(payloadBytes).toBeLessThanOrEqual(maxBuffer);
+			expect(Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr)).toBeLessThanOrEqual(
+				maxBuffer + TRUNCATION_NOTICE_SLACK_BYTES,
+			);
 		},
 	);
 

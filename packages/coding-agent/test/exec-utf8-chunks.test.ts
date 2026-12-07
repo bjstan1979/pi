@@ -41,13 +41,17 @@ it.each(["stdout", "stderr"] as const)(
 		output.write(Buffer.from([0x82, 0xac]));
 
 		const result = await resultPromise;
-		expect(result).toMatchObject({
-			stdout: stream === "stdout" ? "a" : "",
-			stderr: stream === "stderr" ? "a" : "",
-			truncated: true,
-			killed: true,
-		});
+		// RT-012 (de0c73d): on truncation the diagnostic line is appended to stderr,
+		// outside the byte budget. Strip it before asserting the captured payload,
+		// then check the payload alone still honours the shared cap.
+		const notice = /\n\[pi\.exec\] Command output exceeded \d+ bytes; command terminated and output is incomplete\./;
+		const stderrPayload = result.stderr.replace(notice, "");
+		expect(result.stdout).toBe(stream === "stdout" ? "a" : "");
+		expect(stderrPayload).toBe(stream === "stderr" ? "a" : "");
+		expect(result.truncated).toBe(true);
+		expect(result.killed).toBe(true);
+		expect(result.stderr).toMatch(notice);
 		expect(result.code).not.toBe(0);
-		expect(Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr)).toBeLessThanOrEqual(3);
+		expect(Buffer.byteLength(result.stdout) + Buffer.byteLength(stderrPayload)).toBeLessThanOrEqual(3);
 	},
 );
