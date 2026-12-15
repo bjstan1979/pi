@@ -18,6 +18,7 @@ type FakeSession = {
 	bindExtensions: ReturnType<typeof vi.fn>;
 	subscribe: ReturnType<typeof vi.fn>;
 	prompt: ReturnType<typeof vi.fn>;
+	waitForExtensionActions?: ReturnType<typeof vi.fn>;
 	reload: ReturnType<typeof vi.fn>;
 };
 
@@ -223,5 +224,34 @@ describe("runPrintMode", () => {
 		} finally {
 			if (platformDescriptor) Object.defineProperty(process, "platform", platformDescriptor);
 		}
+	});
+
+	it("waits for in-flight extension actions before reading text output and disposing", async () => {
+		const runtimeHost = createRuntimeHost(createAssistantMessage({ text: "initial" }));
+		let resolveExtensionAction = () => {};
+		let disposedBeforeAction = false;
+		runtimeHost.session.waitForExtensionActions = vi.fn(
+			() =>
+				new Promise<void>((resolve) => {
+					resolveExtensionAction = () => {
+						disposedBeforeAction = runtimeHost.dispose.mock.calls.length > 0;
+						runtimeHost.session.state.messages.push(createAssistantMessage({ text: "continued" }));
+						resolve();
+					};
+				}),
+		);
+
+		const run = runPrintMode(runtimeHost as unknown as Parameters<typeof runPrintMode>[0], {
+			mode: "text",
+			initialMessage: "Trigger extension action",
+		});
+		await vi.waitFor(() => expect(runtimeHost.session.waitForExtensionActions).toHaveBeenCalledTimes(1));
+		expect(runtimeHost.dispose).not.toHaveBeenCalled();
+
+		resolveExtensionAction();
+		const exitCode = await run;
+		expect(exitCode).toBe(0);
+		expect(disposedBeforeAction).toBe(false);
+		expect(runtimeHost.dispose).toHaveBeenCalledTimes(1);
 	});
 });

@@ -142,6 +142,16 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 			await session.prompt(message);
 		}
 
+		// Drain extension commands/follow-ups (e.g. rollback + continuePrompt queued via sendUserMessage)
+		// before reading the final state and disposing the extension runner.
+		let activeSession = runtimeHost.session;
+		while (true) {
+			await activeSession.waitForExtensionActions?.();
+			if (runtimeHost.session === activeSession) break;
+			activeSession = runtimeHost.session;
+		}
+		session = activeSession;
+
 		if (mode === "text") {
 			const state = session.state;
 			const lastMessage = state.messages[state.messages.length - 1];
