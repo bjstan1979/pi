@@ -272,75 +272,101 @@ export function shouldCompact(contextTokens: number, contextWindow: number, sett
 
 const ESTIMATED_IMAGE_CHARS = 4800;
 
-function estimateTextAndImageContentChars(content: string | Array<{ type: string; text?: string }>): number {
-	if (typeof content === "string") {
-		return content.length;
-	}
-
-	let chars = 0;
-	for (const block of content) {
-		if (block.type === "text" && block.text) {
-			chars += block.text.length;
-		} else if (block.type === "image") {
-			chars += ESTIMATED_IMAGE_CHARS;
+/**
+ * Count quarter-tokens for text so ASCII preserves exact `chars / 4` behavior
+ * while CJK / fullwidth characters (~1 token/char) are not 4x underestimated.
+ */
+function estimateTextQuarterTokens(text: string): number {
+	let quarters = 0;
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code <= 0x7f) {
+			quarters += 1;
+		} else if (
+			(code >= 0x2e80 && code <= 0x9fff) ||
+			(code >= 0xac00 && code <= 0xd7af) ||
+			(code >= 0xf900 && code <= 0xfaff) ||
+			(code >= 0xfe30 && code <= 0xfe4f) ||
+			(code >= 0xff00 && code <= 0xffef)
+		) {
+			quarters += 4;
+		} else {
+			quarters += 2;
 		}
 	}
-	return chars;
+	return quarters;
+}
+
+function estimateTextAndImageQuarterTokens(content: string | Array<{ type: string; text?: string }>): number {
+	if (typeof content === "string") {
+		return estimateTextQuarterTokens(content);
+	}
+
+	let quarters = 0;
+	for (const block of content) {
+		if (block.type === "text" && block.text) {
+			quarters += estimateTextQuarterTokens(block.text);
+		} else if (block.type === "image") {
+			quarters += ESTIMATED_IMAGE_CHARS;
+		}
+	}
+	return quarters;
 }
 
 /**
- * Estimate token count for a message using chars/4 heuristic.
- * This is conservative (overestimates tokens).
+ * Estimate token count for a message using a CJK-aware quarter-token heuristic.
+ * Pure ASCII preserves exact `Math.ceil(chars / 4)`.
  */
 export function estimateTokens(message: AgentMessage): number {
-	let chars = 0;
+	let quarters = 0;
 
 	switch (message.role) {
 		case "system": {
 			const system = message as SystemMessage;
-			chars = estimateTextAndImageContentChars(system.content);
+			quarters = estimateTextAndImageQuarterTokens(system.content);
 			if (system.sections) {
 				for (const section of Object.values(system.sections)) {
-					if (section) chars += section.length;
+					if (section) quarters += estimateTextQuarterTokens(section);
 				}
 			}
-			if (system.toolsAdded) chars += JSON.stringify(system.toolsAdded).length;
-			return Math.ceil(chars / 4);
+			if (system.toolsAdded) quarters += estimateTextQuarterTokens(JSON.stringify(system.toolsAdded));
+			return Math.ceil(quarters / 4);
 		}
 		case "user": {
-			chars = estimateTextAndImageContentChars(
+			quarters = estimateTextAndImageQuarterTokens(
 				(message as { content: string | Array<{ type: string; text?: string }> }).content,
 			);
-			return Math.ceil(chars / 4);
+			return Math.ceil(quarters / 4);
 		}
 		case "assistant": {
 			const assistant = message as AssistantMessage;
 			for (const block of assistant.content) {
 				if (block.type === "text") {
-					chars += block.text.length;
+					quarters += estimateTextQuarterTokens(block.text);
 				} else if (block.type === "thinking") {
-					chars += block.thinking.length;
+					quarters += estimateTextQuarterTokens(block.thinking);
 				} else if (block.type === "toolCall") {
-					chars += block.name.length + JSON.stringify(block.arguments).length;
+					quarters +=
+						estimateTextQuarterTokens(block.name) + estimateTextQuarterTokens(JSON.stringify(block.arguments));
 				}
 			}
-			return Math.ceil(chars / 4);
+			return Math.ceil(quarters / 4);
 		}
 		case "custom":
 		case "toolResult": {
-			chars = estimateTextAndImageContentChars(message.content);
-			return Math.ceil(chars / 4);
+			quarters = estimateTextAndImageQuarterTokens(message.content);
+			return Math.ceil(quarters / 4);
 		}
 		case "bashExecution": {
 			// !! output is excluded from the LLM context (see convertToLlm)
 			if (message.excludeFromContext) return 0;
-			chars = message.command.length + message.output.length;
-			return Math.ceil(chars / 4);
+			quarters = estimateTextQuarterTokens(message.command) + estimateTextQuarterTokens(message.output);
+			return Math.ceil(quarters / 4);
 		}
 		case "branchSummary":
 		case "compactionSummary": {
-			chars = message.summary.length;
-			return Math.ceil(chars / 4);
+			quarters = estimateTextQuarterTokens(message.summary);
+			return Math.ceil(quarters / 4);
 		}
 	}
 
@@ -474,6 +500,17 @@ export function findCutPoint(
 			// assistant tool call instead of falling back to the first message.
 			cutIndex = cutPoints.find((candidate) => candidate >= i) ?? cutPoints[cutPoints.length - 1];
 			break;
+		}
+	}
+
+	// Avoid splitting an already-completed older turn when a later turn boundary exists.
+	// Only split mid-turn when cutting inside the active/final oversized turn itself.
+	if (!isTurnStartEntry(entries[cutIndex])) {
+		for (let i = cutIndex + 1; i < endIndex; i++) {
+			if (isTurnStartEntry(entries[i])) {
+				cutIndex = i;
+				break;
+			}
 		}
 	}
 
@@ -842,7 +879,17 @@ function findProjectedCutPoint(
 		suffix.every(
 			(entry) => entry.sourceEntry.type !== "compaction" && (!isIntrinsicallyVisible(entry) || isOmitted(entry)),
 		);
-	if (isRecoveryOmissionSuffix) cutIndex++;
+	if (isRecoveryOmissionSuffix) {
+		cutIndex++;
+	} else if (!isProjectedTurnStart(entries[cutIndex])) {
+		// Snap forward to the next turn start if this cut landed inside a completed older turn.
+		for (let i = cutIndex + 1; i < endIndex; i++) {
+			if (isProjectedTurnStart(entries[i])) {
+				cutIndex = i;
+				break;
+			}
+		}
+	}
 
 	while (cutIndex > startIndex) {
 		const previous = entries[cutIndex - 1];

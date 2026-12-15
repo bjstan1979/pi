@@ -10,6 +10,7 @@ import {
 	compact,
 	DEFAULT_COMPACTION_SETTINGS,
 	estimateContextTokens,
+	estimateTokens,
 	findCutPoint,
 	getLastAssistantUsage,
 	prepareCompaction,
@@ -578,6 +579,63 @@ describe("prepareCompaction with previous compaction", () => {
 		expect(summarizedText).toContain("user msg 3 - kept by compaction1");
 		expect(summarizedText).not.toContain("First summary");
 		expect(preparation!.previousSummary).toBe("First summary");
+	});
+
+	it("weights CJK characters higher than ASCII and keeps ASCII exact", () => {
+		const asciiMsg = createUserMessage("a".repeat(808));
+		expect(estimateTokens(asciiMsg)).toBe(202);
+
+		const cjkMsg = createUserMessage("中".repeat(808));
+		expect(estimateTokens(cjkMsg)).toBe(808);
+	});
+
+	it("snaps cut point forward to next turn instead of splitting an already-completed older turn", () => {
+		const u1 = createMessageEntry(createUserMessage("Turn 1 user"));
+		const a1 = createMessageEntry(createAssistantMessage("Turn 1 answer " + "x".repeat(400)));
+		const u2 = createMessageEntry(createUserMessage("Turn 2 user"));
+		const a2a = createMessageEntry(createAssistantMessage("Turn 2 step 1 " + "y".repeat(400)));
+		const a2b = createMessageEntry(createAssistantMessage("Turn 2 final " + "z".repeat(1200)));
+		const u3 = createMessageEntry(createUserMessage("Turn 3 current"));
+		const a3 = createMessageEntry(createAssistantMessage("Turn 3 recent answer"));
+		const entries = [u1, a1, u2, a2a, a2b, u3, a3];
+
+		// Budget lands inside Turn 2 (completed before Turn 3); snap forward to u3 (index 5).
+		const cut = findCutPoint(entries, 0, entries.length, 400);
+		expect(cut).toEqual({
+			firstKeptEntryIndex: 5,
+			turnStartIndex: -1,
+			isSplitTurn: false,
+		});
+
+		const prep = prepareCompaction(entries, {
+			enabled: true,
+			reserveTokens: 16384,
+			keepRecentTokens: 400,
+		});
+		expect(prep).toBeDefined();
+		expect(prep!.firstKeptEntryId).toBe(u3.id);
+		expect(prep!.isSplitTurn).toBe(false);
+		expect(prep!.turnPrefixMessages).toHaveLength(0);
+	});
+
+	it("prevents multi-turn Chinese sessions from backing up excessively on 12k keepRecentTokens", () => {
+		const entries: SessionEntry[] = [];
+		for (let i = 0; i < 6; i++) {
+			entries.push(createMessageEntry(createUserMessage(`第${i}轮请处理任务：` + "中文指令".repeat(200))));
+			entries.push(createMessageEntry(createAssistantMessage(`第${i}轮执行完成：` + "详细结论".repeat(750))));
+		}
+		// Each turn is ~3800 Chinese chars (~3800 tokens). With 12000 keepRecentTokens,
+		// chars/4 would estimate all 6 turns as ~5700 tokens and keep everything (cutting at 0).
+		// CJK-aware estimation keeps only the most recent ~3 turns cleanly on a turn boundary.
+		const prep = prepareCompaction(entries, {
+			enabled: true,
+			reserveTokens: 32768,
+			keepRecentTokens: 12000,
+		});
+		expect(prep).toBeDefined();
+		expect(prep!.isSplitTurn).toBe(false);
+		expect(prep!.messagesToSummarize.length).toBeGreaterThan(0);
+		expect(prep!.firstKeptEntryId).toBe(entries[6].id);
 	});
 });
 
